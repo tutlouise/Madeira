@@ -1307,6 +1307,27 @@ static void *ios_pool_warmer_thread( void *arg )
                             (unsigned long long)vmi.compressed >> 20,
                             (unsigned long long)vmi.external >> 20,
                             (unsigned long long)vmi.reusable >> 20, cycle);
+#ifdef TASK_VM_INFO_REV4_COUNT
+                    /* Siege (2026-11-29): who holds the footprint, from the kernel's own ledgers.
+                     * phys_footprint = internal + compressed (charged at their uncompressed
+                     * size) + IOKit / purgeable non-volatile / tagged ledgers; external (file
+                     * pages, the swap file) and purgeable volatile are not charged. The graphics
+                     * ledger is Metal's (IOAccelerator) share, so phys - graphics is what Wine,
+                     * FEX and the game's heap hold; headroom is limit_bytes_remaining (what
+                     * os_proc_available_memory reports). */
+                    if (vmi_cnt >= TASK_VM_INFO_REV4_COUNT)
+                        dprintf(2, "[footprint-who] graphics=%llu MB (+%llu MB compressed) "
+                                "media=%llu MB purgeable nonvolatile=%llu MB volatile=%llu MB "
+                                "rest=%llu MB headroom=%llu MB (cycle=%u)\n",
+                                (unsigned long long)vmi.ledger_tag_graphics_footprint >> 20,
+                                (unsigned long long)vmi.ledger_tag_graphics_footprint_compressed >> 20,
+                                (unsigned long long)vmi.ledger_tag_media_footprint >> 20,
+                                (unsigned long long)vmi.ledger_purgeable_nonvolatile >> 20,
+                                (unsigned long long)vmi.ledger_purgeable_volatile >> 20,
+                                (unsigned long long)(vmi.phys_footprint > (uint64_t)vmi.ledger_tag_graphics_footprint
+                                                     ? vmi.phys_footprint - (uint64_t)vmi.ledger_tag_graphics_footprint : 0) >> 20,
+                                (unsigned long long)vmi.limit_bytes_remaining >> 20, cycle);
+#endif
                 }
             }
             /* ml566: WHEN does the host malloc zone become corrupt?

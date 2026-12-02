@@ -1116,6 +1116,16 @@ OVERLAY = {
                         "Galactic stalled 0.1-0.7 s at a time early in a mission). [pso-archive] lines in the log say "
                         "how many were found. A game whose config sets pso-archive = 1 keeps madeira-d3d12's folder. "
                         "0: Metal's cache only, as before. Read at the first Direct3D 11 device."},
+    # winemetal's texture creation reads it (dxmt, build/dxmt-patches/0004-metal-lossy-textures.patch).
+    "env.MADEIRA_METAL_LOSSY": {"category": "Memory & JIT pool",
+                "title": "Keep textures at half size (Metal lossy compression)",
+                "kind": "bool", "default": "1", "sources": ["build/dxmt-patches/0004-metal-lossy-textures.patch"],
+                "note": "On by default. Textures a game only draws into or samples (8-bit color and RGBA16Float, in "
+                        "the GPU's own memory, 64x64 and larger) are kept with Metal's lossy compression, at half their "
+                        "size; Apple calls the differences pretty subtle. Not for textures a shader writes, views in "
+                        "another format, data formats or block-compressed ones. A texture Metal refuses this way is made "
+                        "as before and it stays off for the session. [metal-lossy] lines in the log say how many MB it "
+                        "saved. 0: every texture at full size, as before. Read once per session."},
     # DXMT's Direct3D 9 format gate reads it (dxmt/src/d3d9/d3d9_format.cpp, isColorRTFormat).
     "env.MADEIRA_D3D9_LUMINANCE_RT": {"category": "Direct3D 9/10/11 (DXMT)",
                 "title": "Direct3D 9: luminance formats as render targets",
