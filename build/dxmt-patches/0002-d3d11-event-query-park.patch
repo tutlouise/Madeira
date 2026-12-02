@@ -1,0 +1,153 @@
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 0635a0d..7333c3a 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -6,8 +6,65 @@
+ #include "d3d11_context_impl.cpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_staging.hpp"
++#include "util_env.hpp"
++#include <atomic>
++#include <chrono>
++#include <thread>
+ 
+ namespace dxmt {
++
++/* MADEIRA (build/dxmt-patches/0002-d3d11-event-query-park.patch): an engine
++ * that waits for the GPU with `while (GetData(event) == S_FALSE) {}` (Unreal
++ * Engine 4's frame-sync event: Deep Rock Galactic polled one 85 000 to 93 000
++ * times a frame) keeps its render thread at full speed for most of every frame
++ * and heats the phone into throttling. Once a query has been polled
++ * kEventStallThreshold times in a row (EventState::Stall), GetData flushes and
++ * then sleeps in kEventParkNapUs naps until the event is signaled, for at most
++ * kEventParkBudgetUs, before it answers. A poll that would still be answered
++ * S_FALSE is answered S_FALSE: GetData never blocks longer than the budget.
++ * MADEIRA_D3D11_EVENT_PARK=0 answers at once, as before. Read once. */
++constexpr uint32_t kEventParkNapUs = 100;
++constexpr uint32_t kEventParkBudgetUs = 2000;
++
++static bool
++eventParkEnabled() {
++  static const bool enabled = env::getEnvVar("MADEIRA_D3D11_EVENT_PARK") != "0";
++  return enabled;
++}
++
++static void
++eventParkNap() {
++#if defined(_WIN32)
++  /* Sleep() rounds to whole milliseconds; NtDelayExecution takes 100 ns units
++   * (negative = relative). Resolved by name so no declaration of it can clash
++   * with a header's. */
++  using delay_fn = LONG(WINAPI *)(BOOLEAN, const LARGE_INTEGER *);
++  static const delay_fn delay =
++      reinterpret_cast<delay_fn>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtDelayExecution")));
++  if (!delay) {
++    SwitchToThread();
++    return;
++  }
++  LARGE_INTEGER t;
++  t.QuadPart = -(LONGLONG)kEventParkNapUs * 10;
++  delay(FALSE, &t);
++#else
++  std::this_thread::sleep_for(std::chrono::microseconds(kEventParkNapUs));
++#endif
++}
++
++static void
++noteEventPark(bool signaled, uint64_t ns) {
++  static std::atomic<uint64_t> parks{0}, woke{0}, total_ns{0};
++  const uint64_t n = parks.fetch_add(1, std::memory_order_relaxed) + 1;
++  const uint64_t w = woke.fetch_add(signaled ? 1 : 0, std::memory_order_relaxed) + (signaled ? 1 : 0);
++  const uint64_t t = total_ns.fetch_add(ns, std::memory_order_relaxed) + ns;
++  if (n != 1 && n != 64 && (n & ((1u << 16) - 1)) != 0)
++    return;
++  ERR("[d3d11-event-park] ", n, " event polls slept until the GPU got there (", w, " saw it signaled, average ",
++      t / n / 1000, " us; MADEIRA_D3D11_EVENT_PARK=0 answers at once)");
++}
++
+ struct ContextInternalState {
+   using device_mutex_t = d3d11_device_mutex;
+   CommandQueue &cmd_queue;
+@@ -443,6 +500,8 @@ public:
+         break;
+       case EventState::Stall:
+         GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
++        if (eventParkEnabled() && ParkUntilSignaled(static_cast<MTLD3D11EventQuery *>(pAsync)))
++          hr = S_OK;
+         break;
+       case EventState::Signaled:
+         hr = S_OK;
+@@ -507,6 +566,31 @@ public:
+     return hr;
+   }
+ 
++  /* See eventParkEnabled. The device lock is not held while sleeping: Flush
++   * takes and drops it, so other threads keep submitting meanwhile. */
++  bool
++  ParkUntilSignaled(MTLD3D11EventQuery *query) {
++    Flush();   /* the signal has to be on its way to the GPU before waiting for it can end */
++    const auto t0 = std::chrono::steady_clock::now();
++    const auto deadline = t0 + std::chrono::microseconds(kEventParkBudgetUs);
++    bool signaled = false;
++    for (;;) {
++      if (query->CheckEventState(cmd_queue.SignaledEventSeqId()) == EventState::Signaled) {
++        signaled = true;
++        break;
++      }
++      if (std::chrono::steady_clock::now() >= deadline)
++        break;
++      eventParkNap();
++    }
++    const uint64_t ns =
++        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
++    g_perf.event_parks.fetch_add(1, std::memory_order_relaxed);
++    g_perf.event_park_ns.fetch_add(ns, std::memory_order_relaxed);
++    noteEventPark(signaled, ns);
++    return signaled;
++  }
++
+   void
+   STDMETHODCALLTYPE
+   Flush() override {
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 210ca6a..22ae9f7 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -247,17 +247,20 @@ CommandQueue::AccountGpuTime(obj_handle_t cmdbuf, uint64_t frame) {
+   const double dec_ms = take(g_perf.decode_ns) / 1e6, refill_ms = take(g_perf.refill_ns) / 1e6;
+   const double rw_ms = take(g_perf.refill_worker_ns) / 1e6, rq = take(g_perf.refill_queued),
+                ra = take(g_perf.refill_applied), rs = take(g_perf.refill_stale), ro = take(g_perf.refill_overbudget);
+-  char line[800];
++  const double parks = take(g_perf.event_parks), park_ms = take(g_perf.event_park_ns) / 1e6;
++  char line[960];
+   snprintf(line, sizeof(line),
+            "[gpu-perf] ml1254 %.0f frames in %.0f ms (%.1f fps): GPU busy %.0f ms = %.0f%% (%.1f ms/frame), "
+            "%.1f cmdbufs/frame | readback Map waits %.2f/frame, %.1f ms/frame (%.2f/frame on unsubmitted work) | "
+            "not-ready polls/frame: event %.1f, other %.1f | draws/frame %.0f, tess %.0f, GS %.0f | "
+            "game-thread BC decode %.2f ms/frame (%.0f ms per 64 frames), lost-level refill %.2f ms/frame | "
+-           "async refill: worker %.2f ms/frame, queued %.0f applied %.0f stale %.0f over-budget %.0f",
++           "async refill: worker %.2f ms/frame, queued %.0f applied %.0f stale %.0f over-budget %.0f | "
++           "event polls asleep %.1f/frame, %.2f ms/frame",
+            frames, wall_ms, wall_ms > 0 ? frames * 1000.0 / wall_ms : 0.0, busy_ms,
+            wall_ms > 0 ? busy_ms * 100.0 / wall_ms : 0.0, busy_ms / frames, perf_.cmdbufs / frames, waits / frames,
+            wait_ms / frames, unsubmitted / frames, pe / frames, po / frames, draws / frames, tess / frames, gs / frames,
+-           dec_ms / frames, dec_ms, refill_ms / frames, rw_ms / frames, rq, ra, rs, ro);
++           dec_ms / frames, dec_ms, refill_ms / frames, rw_ms / frames, rq, ra, rs, ro, parks / frames,
++           park_ms / frames);
+   ERR(line);
+   perf_.window_frame = frame;
+   perf_.window_start = perf_.last_end;
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index 3a0a0bf..d8fd4bd 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -103,6 +103,9 @@ struct PerfCounters {
+   std::atomic<uint64_t> decode_ns{0}, refill_ns{0};   /* BC work on the game thread */
+   std::atomic<uint64_t> refill_worker_ns{0}, refill_queued{0}, refill_applied{0}, refill_stale{0},
+       refill_overbudget{0};   /* ml1256: the off-thread refill */
++  /* MADEIRA (build/dxmt-patches/0002-d3d11-event-query-park.patch): Direct3D 11
++   * event / timestamp polls that slept until the GPU got there, and how long */
++  std::atomic<uint64_t> event_parks{0}, event_park_ns{0};
+ };
+ struct PerfTimer {   /* ml1254: adds its lifetime to a counter */
+   std::atomic<uint64_t> &sink;

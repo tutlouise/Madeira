@@ -1092,6 +1092,17 @@ OVERLAY = {
                         "gives the next draw a fresh buffer, so draws already recorded keep what they read. "
                         "[d3d9-index-range] lines in the log say how much was copied. 0: the whole-buffer copy, as before. "
                         "Read once per session."},
+    # DXMT's Direct3D 11 GetData reads it (dxmt, build/dxmt-patches/0002-d3d11-event-query-park.patch).
+    "env.MADEIRA_D3D11_EVENT_PARK": {"category": "Direct3D 9/10/11 (DXMT)",
+                "title": "Direct3D 11: sleep while a game waits for the GPU",
+                "kind": "bool", "default": "1", "sources": ["build/dxmt-patches/0002-d3d11-event-query-park.patch"],
+                "note": "On by default. A Direct3D 11 game that waits for the GPU by asking an event query again and "
+                        "again (Unreal Engine 4's frame-sync wait: Deep Rock Galactic asked 85,000 to 93,000 times a "
+                        "frame, its render thread at full speed and the phone heating into throttling) now sleeps after "
+                        "64 asks in a row: each ask waits in 0.1 ms naps until the GPU gets there, for at most 2 ms, "
+                        "instead of answering \"not yet\" at once. [d3d11-event-park] lines and the end of each "
+                        "[gpu-perf] line in the log say how often it slept. 0: answers at once, as before. "
+                        "Read once per session."},
     # DXMT's Direct3D 9 format gate reads it (dxmt/src/d3d9/d3d9_format.cpp, isColorRTFormat).
     "env.MADEIRA_D3D9_LUMINANCE_RT": {"category": "Direct3D 9/10/11 (DXMT)",
                 "title": "Direct3D 9: luminance formats as render targets",
