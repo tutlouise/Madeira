@@ -3960,6 +3960,32 @@ static void ios_set_async_iosb( client_ptr_t iosb, NTSTATUS status, ULONG_PTR in
                      n, (void *)ios_wow_base(), (unsigned)status, (unsigned long long)info, (unsigned long long)iosb );
         return;
     }
+    if (iosb & 3)
+    {
+        /* x86 lets a program keep its OVERLAPPED / IO_STATUS_BLOCK at any address, but
+         * set_async_iosb()'s WriteRelease is an ARM64 store-release (stlr), which takes an
+         * alignment fault on an address that is not a multiple of 4: Deep Rock Galactic (UE4,
+         * 548430) died loading its first level every time, a BUS in invoke_system_apc with the
+         * status at ...e1e and ...2bd. Same order and visibility as set_async_iosb():
+         * Information first, a release fence, then Status, as plain byte-wise stores (ARM64
+         * allows unaligned plain stores to normal memory; only atomics must be aligned). */
+        static volatile unsigned unaligned;
+        unsigned n = __sync_add_and_fetch( &unaligned, 1 );
+        char *io = wine_server_get_ptr( iosb );
+
+        if (n <= 4 || !(n & (n - 1)))
+            dprintf( 2, "[iosb-unaligned] #%u async completion status=%#x at %#llx stored without stlr\n",
+                     n, (unsigned)status, (unsigned long long)iosb );
+        if (in_wow64_call())
+        {
+            ULONG info32 = info;
+            memcpy( io + FIELD_OFFSET( IO_STATUS_BLOCK32, Information ), &info32, sizeof(info32) );
+        }
+        else memcpy( io + FIELD_OFFSET( IO_STATUS_BLOCK, Information ), &info, sizeof(info) );
+        __atomic_thread_fence( __ATOMIC_RELEASE );
+        memcpy( io, &status, sizeof(status) );  /* Status is the first field of both layouts */
+        return;
+    }
     set_async_iosb( iosb, status, info );
 }
 
