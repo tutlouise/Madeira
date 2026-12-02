@@ -1105,6 +1105,17 @@ OVERLAY = {
                         "instead of answering \"not yet\" at once. [d3d11-event-park] lines and the end of each "
                         "[gpu-perf] line in the log say how often it slept. 0: answers at once, as before. "
                         "Read once per session."},
+    # DXMT's D3D11CoreCreateDevice reads it (dxmt, build/dxmt-patches/0003-d3d11-pipeline-archive.patch).
+    "d3d11-pso-archive": {"category": "Direct3D 9/10/11 (DXMT)",
+                "title": "Direct3D 11: keep compiled pipelines between sessions",
+                "kind": "bool", "default": "1", "sources": ["build/dxmt-patches/0003-d3d11-pipeline-archive.patch"],
+                "note": "On by default. A 64-bit Direct3D 11 game's compiled pipelines go into Metal binary archives "
+                        "of Madeira's own (LOCALAPPDATA\\Madeira\\PipelineArchive\\d3d11-<program>-<hash>), which "
+                        "are looked in first, as pso-archive does for Direct3D 12: Metal's own cache can be emptied by "
+                        "iOS between sessions, and a pipeline that compiles again holds its first draw (Deep Rock "
+                        "Galactic stalled 0.1-0.7 s at a time early in a mission). [pso-archive] lines in the log say "
+                        "how many were found. A game whose config sets pso-archive = 1 keeps madeira-d3d12's folder. "
+                        "0: Metal's cache only, as before. Read at the first Direct3D 11 device."},
     # DXMT's Direct3D 9 format gate reads it (dxmt/src/d3d9/d3d9_format.cpp, isColorRTFormat).
     "env.MADEIRA_D3D9_LUMINANCE_RT": {"category": "Direct3D 9/10/11 (DXMT)",
                 "title": "Direct3D 9: luminance formats as render targets",

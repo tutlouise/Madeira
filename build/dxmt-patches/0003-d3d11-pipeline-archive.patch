@@ -1,0 +1,126 @@
+diff --git a/src/d3d11/d3d11.cpp b/src/d3d11/d3d11.cpp
+index 85cbc03..6205927 100644
+--- a/src/d3d11/d3d11.cpp
++++ b/src/d3d11/d3d11.cpp
+@@ -5,11 +5,110 @@
+ #include "log/log.hpp"
+ #include "util_string.hpp"
+ #include "dxmt_capture.hpp"
++#include "winemetal.h"
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
+ #include <exception>
++#include <mutex>
+ 
+ namespace dxmt {
+ Logger Logger::s_instance("d3d11.log");
+ 
++#if !defined(DXMT_NATIVE) && !defined(__i386__)
++/* Madeira (build/dxmt-patches/0003): a Direct3D 11 game's compiled pipelines
++ * kept across sessions in Metal binary archives.
++ *
++ * winemetal keeps every render and compute pipeline it creates in binary
++ * archives of its own once a folder is named (MadeiraCtl op 11), and looks
++ * there first. Only madeira-d3d12 named one (madeira.cfg pso-archive = 1), so
++ * a Direct3D 11 game had only Metal's own cache, which iOS can empty between
++ * sessions (GTA V's logs 2026-10-26: 19 of its first 500 pipelines found in
++ * the next session). A miss compiles again at its first draw and the draw
++ * waits for it (MTLCompiledGraphicsPipelineImpl::GetPipeline): Deep Rock
++ * Galactic stalled 0.1-0.7 s at a time for the first ~35 s of a mission
++ * (2026-11-29).
++ *
++ * madeira.cfg d3d11-pso-archive: 1 (default) names a folder at the first
++ * Direct3D 11 device; 0 = Metal's cache only, as before. A game whose config
++ * sets pso-archive = 1 is left to madeira-d3d12, which names its own. The
++ * folder is LOCALAPPDATA\Madeira\PipelineArchive\d3d11-<program>-<hash of its
++ * path>, beside madeira-d3d12's, so a new build does not prune it; winemetal
++ * caps the chunks (MADEIRA_PSO_ARCHIVE_MB) and prints [pso-archive] lines.
++ * The wow64 entry forwards no MadeiraCtl op but 7, so 32-bit games keep
++ * Metal's cache. */
++static long long
++MadeiraCfgInt(const char *key, long long dflt) {
++  struct madeira_ctl_args a;
++  char v[64];
++  memset(&a, 0, sizeof a);
++  memset(v, 0, sizeof v);
++  a.op = 2;
++  a.ptr = (uint64_t)(uintptr_t)v;
++  a.len = sizeof v;
++  snprintf(a.name, sizeof a.name, "%s", key);
++  MadeiraCtl(&a);
++  return (a.ret && v[0]) ? strtoll(v, nullptr, 0) : dflt;
++}
++
++static void
++MadeiraD3D11PipelineArchive() {
++  static std::once_flag once;
++  std::call_once(once, [] {
++    if (MadeiraCfgInt("d3d11-pso-archive", 1) <= 0 || MadeiraCfgInt("pso-archive", 0) > 0)
++      return;
++    WCHAR exe[MAX_PATH], base[MAX_PATH], dir[MAX_PATH], stem[49];
++    DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
++    if (!n || n >= MAX_PATH)
++      return;
++    uint64_t hash = 0xcbf29ce484222325ull; /* FNV-1a over the lower-cased path */
++    for (DWORD i = 0; i < n; i++) {
++      WCHAR c = (exe[i] >= L'A' && exe[i] <= L'Z') ? WCHAR(exe[i] + (L'a' - L'A')) : exe[i];
++      hash = (hash ^ uint64_t(c)) * 0x100000001b3ull;
++    }
++    const WCHAR *name = wcsrchr(exe, L'\\');
++    name = name ? name + 1 : exe;
++    unsigned k = 0;
++    for (; name[k] && name[k] != L'.' && k + 1 < sizeof stem / sizeof stem[0]; k++) {
++      WCHAR c = name[k];
++      stem[k] = ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'-' ||
++                 c == L'_')
++                    ? c
++                    : L'_';
++    }
++    stem[k] = 0;
++    DWORD b = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
++    if (!b || b >= MAX_PATH - 128)
++      return;
++    _snwprintf(dir, MAX_PATH, L"%ls\\Madeira", base);
++    CreateDirectoryW(dir, nullptr);
++    _snwprintf(dir, MAX_PATH, L"%ls\\Madeira\\PipelineArchive", base);
++    CreateDirectoryW(dir, nullptr);
++    _snwprintf(dir, MAX_PATH, L"%ls\\Madeira\\PipelineArchive\\d3d11-%ls-%016llx", base, stem,
++               (unsigned long long)hash);
++    CreateDirectoryW(dir, nullptr);
++    typedef char *(CDECL * unix_name_fn)(LPCWSTR);
++    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
++    unix_name_fn unix_name = k32 ? (unix_name_fn)(void *)GetProcAddress(k32, "wine_get_unix_file_name") : nullptr;
++    char *udir = unix_name ? unix_name(dir) : nullptr;
++    if (!udir) {
++      Logger::err("[pso-archive] d3d11: the folder has no unix name; Metal's cache only");
++      return;
++    }
++    struct madeira_ctl_args a;
++    memset(&a, 0, sizeof a);
++    a.op = 11;
++    a.ptr = (uint64_t)(uintptr_t)udir;
++    MadeiraCtl(&a);
++    Logger::err(str::format(a.ret ? "[pso-archive] d3d11: compiled pipelines kept in "
++                                  : "[pso-archive] d3d11: winemetal took no folder (remote mode, or another was "
++                                    "named first); not ",
++                            udir, " (madeira.cfg d3d11-pso-archive = 0 turns this off)"));
++    HeapFree(GetProcessHeap(), 0, udir);
++  });
++}
++#endif
++
+ extern "C" HRESULT WINAPI
+ D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
+                       UINT Flags, const D3D_FEATURE_LEVEL *pFeatureLevels,
+@@ -79,6 +178,10 @@ D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
+     return E_INVALIDARG;
+   }
+ 
++#if !defined(DXMT_NATIVE) && !defined(__i386__)
++  MadeiraD3D11PipelineArchive();
++#endif
++
+   try {
+     Logger::info(str::format("Using feature level ", devFeatureLevel));
+ 
