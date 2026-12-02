@@ -1116,6 +1116,27 @@ OVERLAY = {
                         "Galactic stalled 0.1-0.7 s at a time early in a mission). [pso-archive] lines in the log say "
                         "how many were found. A game whose config sets pso-archive = 1 keeps madeira-d3d12's folder. "
                         "0: Metal's cache only, as before. Read at the first Direct3D 11 device."},
+    # DXMT's Direct3D 11 texture creation reads them (dxmt, build/dxmt-patches/0005-d3d11-mip-drop.patch).
+    "env.MADEIRA_D3D11_MIP_DROP": {"category": "Memory & JIT pool",
+                "title": "Direct3D 11: large textures without their top level",
+                "kind": "choice", "default": "",
+                "choices": [("", "While memory is tight (default)"), ("auto", "While memory is tight"),
+                            ("1", "Always"), ("0", "Off")],
+                "sources": ["build/dxmt-patches/0005-d3d11-mip-drop.patch"],
+                "note": "While memory is tight by default. A large Direct3D 11 texture a game only samples (1024x1024 "
+                        "and up, block-compressed or 8-bit color, not drawn into, not an array or cube) is made without "
+                        "its most detailed level: half the width and height, about 75% less memory (Deep Rock Galactic "
+                        "reached 4.4 GB of the iPhone's 6.1 GB in a mission). The game still sees the size it asked "
+                        "for; those textures look one step softer up close. Default and auto: only while the app has "
+                        "less than env.MADEIRA_D3D11_MIP_DROP_MB of memory left, checked at most every 0.2 s. "
+                        "1: always. 0: every texture keeps every level, as before. [mip-drop] lines in the log say how "
+                        "many MB it saved. Read once per session."},
+    "env.MADEIRA_D3D11_MIP_DROP_MB": {"category": "Memory & JIT pool",
+                "title": "Direct3D 11: memory left before textures lose their top level (MB)",
+                "kind": "int", "default": "1536", "sources": ["build/dxmt-patches/0005-d3d11-mip-drop.patch"],
+                "note": "Only with env.MADEIRA_D3D11_MIP_DROP unset or auto: Direct3D 11 textures made while the app "
+                        "has less than this much memory left before iOS stops it lose their top level; those made "
+                        "with more left keep every level. Unset: 1536. 0: never. Read once per session."},
     # winemetal's texture creation reads it (dxmt, build/dxmt-patches/0004-metal-lossy-textures.patch).
     "env.MADEIRA_METAL_LOSSY": {"category": "Memory & JIT pool",
                 "title": "Keep textures at half size (Metal lossy compression)",

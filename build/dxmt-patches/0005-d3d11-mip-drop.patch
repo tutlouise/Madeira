@@ -1,0 +1,731 @@
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 7257ecf..bd24e1a 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -24,6 +24,7 @@ since it is for internal use only
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_format.hpp"
++#include "dxmt_mip_drop.hpp"   /* Madeira 0005 */
+ #include "dxmt_ring_bump_allocator.hpp"
+ #include "dxmt_staging.hpp"
+ #include "d3d11_resource.hpp"
+@@ -1210,10 +1211,19 @@ public:
+       ERR("ResolveSubresource: invalid format ", Format);
+       return;
+     }
++    /* Madeira (build/dxmt-patches/0005-d3d11-mip-drop.patch): a destination
++     * made without its top level holds the game's mip m in Metal level m-1 and
++     * has no level for mip 0, which is then not resolved into. */
++    uint32_t dst_level = DstSubresource % Dst.Texture2DDesc.MipLevels;
++    if (auto t = GetTexture(pDstResource)) {
++      const mip_drop::CopyPlan plan = mip_drop::PlanCopy(0, 0, dst_level, t->mipBias());
++      if (!plan.copy)
++        return;
++      dst_level = plan.dst_level;
++    }
+     InvalidateCurrentPass();
+     EmitOP([src = static_cast<D3D11ResourceCommon *>(pSrcResource)->texture(),
+-            dst = static_cast<D3D11ResourceCommon *>(pDstResource)->texture(),
+-            dst_level = DstSubresource % Dst.Texture2DDesc.MipLevels,
++            dst = static_cast<D3D11ResourceCommon *>(pDstResource)->texture(), dst_level,
+             dst_slice = DstSubresource / Dst.Texture2DDesc.MipLevels, SrcSubresource,
+             format = format_desc.PixelFormat](ArgumentEncodingContext &enc) mutable {
+       TextureViewDescriptor src_desc;
+@@ -3934,39 +3944,61 @@ public:
+      *
+      * Staging resources are never clamped; GetTexture() returns null for them,
+      * so they take bias 0, which is what we want. Drop only when a requested
+-     * logical level sits below its own texture's bias -- it does not exist. */
++     * logical level sits below its own texture's bias -- it does not exist.
++     *
++     * Madeira (build/dxmt-patches/0005-d3d11-mip-drop.patch): the level rule
++     * is mip_drop::PlanCopy (the host check runs it over CopyResource and
++     * Unreal's grow/shrink copies), and the lost marks are kept for a texture
++     * with NO bias too: with MADEIRA_D3D11_MIP_DROP=auto two textures of the
++     * same description can differ in whether they kept their top, so a copy
++     * from a dropped texture leaves a lost level in one that kept it, and a
++     * later copy out of that one must carry the mark (and a copy into it
++     * clear it) like any other. A destination the GPU also renders or
++     * writes into gets no mark: only uploads and copies clear one, so a
++     * render target would have been sampled one level down for good. */
+     {
+-      uint32_t src_bias = 0, dst_bias = 0;
+-      if (auto t = GetTexture(cmd.pSrc)) src_bias = t->mipBias();
+-      if (auto t = GetTexture(cmd.pDst)) dst_bias = t->mipBias();
+-      if (src_bias || dst_bias) {
+-        if (cmd.Src.MipLevel < src_bias || cmd.Dst.MipLevel < dst_bias) {
++      uint32_t src_bias = 0, dst_bias = 0, src_lost = 0, dst_lost = 0;
++      Rc<Texture> src_tex = GetTexture(cmd.pSrc), dst_tex = GetTexture(cmd.pDst);
++      if (src_tex) {
++        src_bias = src_tex->mipBias();
++        src_lost = src_tex->lostLevels();
++      }
++      bool dst_marks = false;
++      if (dst_tex) {
++        dst_bias = dst_tex->mipBias();
++        dst_lost = dst_tex->lostLevels();
++        dst_marks =
++            !(dst_tex->usage() & WMTTextureUsageRenderTarget) && !(dst_tex->usage() & WMTTextureUsageShaderWrite);
++      }
++      if (src_bias || dst_bias || src_lost || dst_lost) {
++        const mip_drop::CopyPlan plan = mip_drop::PlanCopy(cmd.Src.MipLevel, src_bias, cmd.Dst.MipLevel, dst_bias);
++        if (!plan.copy) {
+           g_cp_dropped.fetch_add(1, std::memory_order_relaxed);
+           /* ml1247: the destination level EXISTS but the source level was clamped
+            * away -- that destination mip is never filled and stays zero.
+            * ml1252: remember it, so sampling steps past it and the next upload
+            * of the level above refills it (see UpdateTexture). */
+-          if (cmd.Dst.MipLevel >= dst_bias) {
++          if (plan.dst_lost) {
+             g_cp_lost.fetch_add(1, std::memory_order_relaxed);
+-            if (auto t = GetTexture(cmd.pDst)) {
+-              t->markLevelLost(cmd.Dst.MipLevel - dst_bias);
+-              t->noteLevelWritten(cmd.Dst.MipLevel - dst_bias);   /* ml1256 */
++            if (dst_marks) {
++              dst_tex->markLevelLost(plan.dst_level);
++              dst_tex->noteLevelWritten(plan.dst_level);   /* ml1256 */
+             }
+           }
+           return;
+         }
+-        cmd.Src.MipLevel -= src_bias;
+-        cmd.Dst.MipLevel -= dst_bias;
+-        g_cp_xlated.fetch_add(1, std::memory_order_relaxed);
++        cmd.Src.MipLevel = plan.src_level;
++        cmd.Dst.MipLevel = plan.dst_level;
++        if (src_bias || dst_bias)
++          g_cp_xlated.fetch_add(1, std::memory_order_relaxed);
+         /* ml1252/ml1253: an empty level copied is still empty -- carry the mark
+          * across, or pool moves launder a lost level into a "filled" one. */
+-        if (auto t = GetTexture(cmd.pDst)) {
+-          auto s_ = GetTexture(cmd.pSrc);
+-          t->noteLevelWritten(cmd.Dst.MipLevel);   /* ml1256 */
+-          if (s_ && ((s_->lostLevels() >> cmd.Src.MipLevel) & 1u))
+-            t->markLevelLost(cmd.Dst.MipLevel);
++        if (dst_tex) {
++          dst_tex->noteLevelWritten(cmd.Dst.MipLevel);   /* ml1256 */
++          if (dst_marks && ((src_lost >> cmd.Src.MipLevel) & 1u))
++            dst_tex->markLevelLost(cmd.Dst.MipLevel);
+           else
+-            t->markLevelFilled(cmd.Dst.MipLevel);
++            dst_tex->markLevelFilled(cmd.Dst.MipLevel);
+         }
+       }
+     }
+@@ -4595,7 +4627,9 @@ public:
+           cmd.DstOrigin.x == 0 && cmd.DstOrigin.y == 0 && cmd.DstOrigin.z == 0 && cmd.DstSize.depth == 1 &&
+           cmd.DstSize.width == std::max(1u, dst->width() >> refill_level) &&
+           cmd.DstSize.height == std::max(1u, dst->height() >> refill_level);
+-      if (mip_bias) {
++      /* Madeira (0005): a texture with no bias can hold lost levels too (a
++       * copy from one made without its top), and an upload fills them. */
++      if (mip_bias || dst->lostLevels()) {
+         dst->markLevelFilled(refill_level);
+         dst->noteLevelWritten(refill_level);   /* ml1256 */
+       }
+@@ -4617,8 +4651,9 @@ public:
+       });
+ 
+       /* ml1252: REFILL LEVELS A CLAMPED COPY LOST -- see RefillLostLevels. The
+-       * level just uploaded is decoded in bc_decoded; the one below it may be lost. */
+-      if (mip_bias && bc_decoded && refill_full_level && ((refill_dst->lostLevels() >> (refill_level + 1)) & 1u)) {
++       * level just uploaded is decoded in bc_decoded; the one below it may be lost.
++       * Madeira (0005): whatever the bias, for the same reason as above. */
++      if (bc_decoded && refill_full_level && ((refill_dst->lostLevels() >> (refill_level + 1)) & 1u)) {
+         PerfTimer _t{g_perf.refill_ns};   /* ml1254 */
+         RefillLostLevels(refill_dst, bc_decoded.get(), std::max(1u, refill_dst->width() >> refill_level),
+                          std::max(1u, refill_dst->height() >> refill_level), bc_kind, refill_level + 1, refill_slice);
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index dfc927b..6a00505 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -9,10 +9,12 @@
+ #include "util_win32_compat.h"
+ #include "config/config.hpp"   /* ml675: d3d11.mipClampBC */
+ #include "d3d11_mip_clamp_policy.hpp"   /* ml2000: d3d11.mipClampAuto */
++#include "dxmt_mip_drop.hpp"   /* Madeira 0005: MADEIRA_D3D11_MIP_DROP */
+ #include "util_env.hpp"
+ #include "util_madeira_switch.hpp"
+ #include "winemetal.h"
+ #include <atomic>
++#include <chrono>
+ #include <cstring>
+ 
+ namespace dxmt {
+@@ -208,6 +210,11 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE CreateRenderTargetView(const D3D11_RENDER_TARGET_VIEW_DESC1 *pDesc,
+                                  ID3D11RenderTargetView1 **ppView) override {
++    /* Madeira (0005): a texture missing its top levels is bound as a shader
++     * resource only, so D3D11 refuses this view of it too; MipSlice below is
++     * the game's level, which would address the wrong Metal level. */
++    if (mip_bias_)
++      return E_INVALIDARG;
+     D3D11_RENDER_TARGET_VIEW_DESC1 finalDesc;
+     if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc,
+                                                     &finalDesc))) {
+@@ -237,6 +244,8 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE CreateDepthStencilView(const D3D11_DEPTH_STENCIL_VIEW_DESC *pDesc,
+                                  ID3D11DepthStencilView **ppView) override {
++    if (mip_bias_)   /* Madeira (0005): see CreateRenderTargetView */
++      return E_INVALIDARG;
+     D3D11_DEPTH_STENCIL_VIEW_DESC finalDesc;
+     if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc,
+                                                     &finalDesc))) {
+@@ -292,22 +301,22 @@ public:
+     D3D11_SHADER_RESOURCE_VIEW_DESC1 physDesc = finalDesc;
+     uint32_t physMips = this->desc.MipLevels;
+     if (mip_bias_) {
+-      physMips = this->desc.MipLevels > mip_bias_ ? this->desc.MipLevels - mip_bias_ : 1;
+-      uint32_t most = physDesc.Texture2D.MostDetailedMip;
+-      uint32_t count = physDesc.Texture2D.MipLevels;
+-      physDesc.Texture2D.MostDetailedMip = most > mip_bias_ ? most - mip_bias_ : 0;
+-      if (count != (uint32_t)-1) {
+-        uint32_t drop = most < mip_bias_ ? mip_bias_ - most : 0;
+-        physDesc.Texture2D.MipLevels = count > drop ? count - drop : 1;
+-      }
+-      if (physDesc.Texture2D.MostDetailedMip >= physMips) {
++      /* Madeira (build/dxmt-patches/0005-d3d11-mip-drop.patch): the same rule
++       * as before, moved into mip_drop::PhysicalViewRange so the host check
++       * runs it. MostDetailedMip and MipLevels are the first two fields of
++       * every 1D, 2D, 3D and cube view, so Texture2D addresses them for all. */
++      physMips = mip_drop::PhysicalMips(this->desc.MipLevels, mip_bias_);
++      const mip_drop::ViewRange range = mip_drop::PhysicalViewRange(
++          physDesc.Texture2D.MostDetailedMip, physDesc.Texture2D.MipLevels, this->desc.MipLevels, mip_bias_
++      );
++      if (range.clamped) {
+         static uint32_t oob_n;
+         if (oob_n++ < 8)
+-          ERR("[mip-clamp] ml675 SRV MostDetailedMip ", physDesc.Texture2D.MostDetailedMip,
++          ERR("[mip-clamp] ml675 SRV MostDetailedMip ", finalDesc.Texture2D.MostDetailedMip - mip_bias_,
+               " >= physical mips ", physMips, " after bias ", mip_bias_, " -- clamping");
+-        physDesc.Texture2D.MostDetailedMip = physMips - 1;
+-        physDesc.Texture2D.MipLevels = 1;
+       }
++      physDesc.Texture2D.MostDetailedMip = range.most;
++      physDesc.Texture2D.MipLevels = range.count;
+     }
+     if (FAILED(InitializeAndNormalizeViewDescriptor(
+             this->m_parent, physMips, arraySize, this->underlying_texture_.ptr(), physDesc, descriptor
+@@ -327,6 +336,8 @@ public:
+   STDMETHODCALLTYPE
+   CreateUnorderedAccessView(const D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pDesc,
+                             ID3D11UnorderedAccessView1 **ppView) override {
++    if (mip_bias_)   /* Madeira (0005): see CreateRenderTargetView */
++      return E_INVALIDARG;
+     D3D11_UNORDERED_ACCESS_VIEW_DESC1 finalDesc;
+     if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc,
+                                                     &finalDesc))) {
+@@ -532,6 +543,133 @@ MipClampAutoBias(uint32_t width, uint32_t height, uint32_t mip_levels) {
+   return bias;
+ }
+ 
++/* ---- Madeira (build/dxmt-patches/0005-d3d11-mip-drop.patch): texture memory saver ----
++ *
++ * On an 8 GB iPhone the app is stopped at about 6.1 GB of phys_footprint, and
++ * Deep Rock Galactic (UE4) held 4.4 GB in a mission (2026-11-29). The ml2000
++ * clamp above is BC only and off in every 64-bit build. This makes a large
++ * texture that is only sampled (mip_drop::Eligible: 1024x1024 and up, BC or
++ * 8-bit color, SRV binding only, no misc flags) without its top level: bias 1
++ * on the same machinery, so the Metal texture is half the width and height
++ * with one level fewer, about 75% less memory, and GetDesc still reports the
++ * descriptor the game asked for.
++ *
++ * BC qualifies whether the GPU samples it (A18: [gpu-caps] ml709 BC=1, the
++ * blocks go to Metal as they are) or not (decoded). Native BC has no decoded
++ * image, so the ml1252/ml1253 refills (gated on !supportsBCTextureCompression
++ * and on bc_decoded) never run for it: a level a copy could not fill stays
++ * empty and the SRV binding steps past it (mip_drop::FirstSampledLevel), so
++ * the texture keeps the resolution it had instead of showing black.
++ *
++ * env.MADEIRA_D3D11_MIP_DROP: auto (default) drops while MadeiraCtl op 7 says
++ * the process is less than env.MADEIRA_D3D11_MIP_DROP_MB (default 1536) from
++ * its limit, the reading at most mip_drop::kRequeryMs old (one MadeiraCtl
++ * call per 200 ms, not one per texture); 1 drops always; 0 never, as before.
++ * Read once, at the first 2D texture. An explicit d3d11.mipClampBC or the
++ * ml2000 auto clamp decides first; this adds bias 1 only where they set none.
++ * [mip-drop] lines give the count and the MB saved (the dropped level's size
++ * as Metal holds it, before 0004's lossy compression). */
++static_assert(mip_drop::kHeadroomUnknown == mip_clamp::kHeadroomUnknown &&
++              mip_drop::kHeadroomUnavailable == mip_clamp::kHeadroomUnavailable);
++
++struct MipDropConfig {
++  mip_drop::Mode mode;
++  uint32_t threshold_mb;
++};
++
++static const MipDropConfig &
++GetMipDropConfig() {
++  static const MipDropConfig cfg = [] {
++    MipDropConfig c;
++    const std::string mode = env::getEnvVar("MADEIRA_D3D11_MIP_DROP");
++    const std::string mb = env::getEnvVar("MADEIRA_D3D11_MIP_DROP_MB");
++    c.mode = mip_drop::ParseMode(mode.c_str());
++    c.threshold_mb = mip_drop::ParseThresholdMB(mb.c_str());
++    switch (c.mode) {
++    case mip_drop::Mode::Off:
++      ERR("[mip-drop] off (MADEIRA_D3D11_MIP_DROP = ", mode, "): every texture keeps its top level");
++      break;
++    case mip_drop::Mode::Always:
++      ERR("[mip-drop] always (MADEIRA_D3D11_MIP_DROP = ", mode,
++          "): large sample-only textures are made without their top level");
++      break;
++    case mip_drop::Mode::Auto:
++      ERR("[mip-drop] auto: large sample-only textures are made without their top level while memory headroom is "
++          "under ", c.threshold_mb, " MB (MADEIRA_D3D11_MIP_DROP_MB); MADEIRA_D3D11_MIP_DROP = 0 turns it off, "
++          "1 drops always");
++      break;
++    }
++    return c;
++  }();
++  return cfg;
++}
++
++static uint64_t
++MipDropNowMs() {
++  return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
++             std::chrono::steady_clock::now().time_since_epoch()
++  ).count();
++}
++
++static mip_drop::HeadroomCache g_mip_drop_headroom;
++static std::atomic<uint64_t> g_mip_drop_textures{0};
++static std::atomic<uint64_t> g_mip_drop_bytes{0};
++static std::atomic<bool> g_mip_drop_unavailable_said{false};
++
++/* 1 when this texture is made without its top level, else 0. The cheap checks
++ * come first: an ineligible texture never asks for the headroom. */
++static uint32_t
++MipDropBias(MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &desc) {
++  const MipDropConfig &cfg = GetMipDropConfig();
++  if (cfg.mode == mip_drop::Mode::Off)
++    return 0;
++  const mip_drop::FormatInfo format = mip_drop::ClassifyFormat((uint32_t)desc.Format);
++  if (format.kind == mip_drop::Format::None || desc.TextureLayout != D3D11_TEXTURE_LAYOUT_UNDEFINED)
++    return 0;
++  mip_drop::Texture2DFacts facts = {};
++  facts.width = desc.Width;
++  facts.height = desc.Height;
++  facts.mip_levels = desc.MipLevels;
++  facts.array_size = desc.ArraySize;
++  facts.sample_count = desc.SampleDesc.Count;
++  facts.format = (uint32_t)desc.Format;
++  facts.usage = (uint32_t)desc.Usage;
++  facts.bind_flags = desc.BindFlags;
++  facts.cpu_access = desc.CPUAccessFlags;
++  facts.misc_flags = desc.MiscFlags;
++  if (!mip_drop::Eligible(facts))
++    return 0;
++  int64_t headroom = mip_drop::kHeadroomUnknown;
++  if (cfg.mode == mip_drop::Mode::Auto) {
++    headroom = g_mip_drop_headroom.get(MipDropNowMs(), [] {
++      int64_t footprint = 0;
++      return QueryHeadroomMB(&footprint);
++    });
++    if (headroom == mip_drop::kHeadroomUnavailable && !g_mip_drop_unavailable_said.exchange(true))
++      ERR("[mip-drop] auto: memory headroom is unavailable here (MadeiraCtl op 7); every texture keeps its top "
++          "level");
++  }
++  if (!mip_drop::Drops(cfg.mode, headroom, cfg.threshold_mb))
++    return 0;
++  const uint64_t n = g_mip_drop_textures.fetch_add(1, std::memory_order_relaxed) + 1;
++  const bool gpu_samples_bc =
++      format.kind == mip_drop::Format::Bc && pDevice->GetMTLDevice().supportsBCTextureCompression();
++  const uint64_t bytes = mip_drop::DroppedBytes(format, desc.Width, desc.Height, gpu_samples_bc);
++  const uint64_t saved = g_mip_drop_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
++  if (mip_drop::ShouldLog(n)) {
++    if (cfg.mode == mip_drop::Mode::Auto)
++      ERR("[mip-drop] ", n, " textures created without their top level: ", saved >> 20, " MB saved (auto: headroom ",
++          headroom, " MB < ", cfg.threshold_mb, " MB); this one ", desc.Width, "x", desc.Height, ", DXGI format ",
++          (uint32_t)desc.Format);
++    else
++      ERR("[mip-drop] ", n, " textures created without their top level: ", saved >> 20,
++          " MB saved (MADEIRA_D3D11_MIP_DROP = 1); this one ", desc.Width, "x", desc.Height, ", DXGI format ",
++          (uint32_t)desc.Format);
++  }
++  return 1;
++}
++/* ---- end of 0005's texture memory saver ---- */
++
+ template <typename tag>
+ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+                                     const typename tag::DESC1 *pDesc,
+@@ -596,6 +734,9 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+        * per-slice initial-data remap below and TranslateSubresource). */
+       mip_bias = MipClampAutoBias(finalDesc.Width, finalDesc.Height, finalDesc.MipLevels);
+     }
++    /* Madeira (0005): the texture memory saver, where neither clamp set a bias. */
++    if (!mip_bias)
++      mip_bias = MipDropBias(pDevice, finalDesc);
+     if (mip_bias) {
+       physDesc.Width     = std::max(1u, finalDesc.Width  >> mip_bias);
+       physDesc.Height    = std::max(1u, finalDesc.Height >> mip_bias);
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 65ee79a..4fc0dc9 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -11,6 +11,7 @@
+ #include <cstdint>
+ #include <cfloat>
+ #include "dxmt_mem_census.hpp"
++#include "dxmt_mip_drop.hpp"   /* Madeira 0005 */
+ #include "config/config.hpp"   /* ml754 */
+ #include "util_madeira_switch.hpp"
+ #include <algorithm>
+@@ -383,10 +384,12 @@ ArgumentEncodingContext::encodeShaderResources(
+           float min_lod = 0.0f;
+           if (uint32_t lost = srv.texture->lostLevels()) {   /* else it is always 0 */
+             const uint32_t view_base = srv.texture->firstMiplevel(viewIdChecked);   /* physical */
+-            uint32_t lvl = view_base;
+-            while (lvl < 31 && ((lost >> lvl) & 1u) && (lvl + 1) < srv.texture->mipLevelCount())
+-              lvl++;
+-            min_lod = float(lvl - view_base);
++            /* Madeira (build/dxmt-patches/0005-d3d11-mip-drop.patch): past a
++             * lost level below a filled one too, not only a lost run at the
++             * top (see mip_drop::FirstSampledLevel). */
++            const uint32_t view_end =
++                std::min(view_base + srv.texture->miplevelCount(viewIdChecked), srv.texture->mipLevelCount());
++            min_lod = float(mip_drop::FirstSampledLevel(lost, view_base, view_end) - view_base);
+           }
+           encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(srv.texture->arrayLength(viewIdChecked), min_lod);
+           makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
+diff --git a/src/dxmt/dxmt_mip_drop.hpp b/src/dxmt/dxmt_mip_drop.hpp
+new file mode 100644
+index 0000000..11c7be0
+--- /dev/null
++++ b/src/dxmt/dxmt_mip_drop.hpp
+@@ -0,0 +1,315 @@
++#pragma once
++/* Madeira (build/dxmt-patches/0005-d3d11-mip-drop.patch): the pure half of the
++ * Direct3D 11 texture memory saver, kept free of Windows and Metal types so
++ * madeira-fork's tests/host/check-d3d11-mip-drop.py compiles it on the host.
++ *
++ * On an 8 GB iPhone the app is stopped at about 6.1 GB of phys_footprint, and
++ * Deep Rock Galactic (UE4, Direct3D 11) held 4.4 GB in a mission (2026-11-29).
++ * Most of that is textures, nearly all BC (Deep Rock Galactic: BC1/3/5/7),
++ * kept as BC where the GPU samples it (A18: [gpu-caps] ml709 BC=1) and decoded
++ * to RGBA8/RG8/R8 at 4-8x their size where it does not. A large texture that is
++ * only sampled is now made without its most detailed level -- half the width
++ * and height, one level fewer, about 75% of its memory -- while the game keeps
++ * seeing the descriptor it asked for. D3D11 mip m is Metal level m-1; data for
++ * mip 0 is dropped however it arrives. A shader that samples with normalized
++ * UVs reads the old mip 1 at LOD 0.
++ *
++ * It rides on the mip bias ml675/ml745/ml746 built for d3d11.mipClampBC
++ * (Texture::mipBias(), translated by initial data, UpdateSubresource, copies
++ * and SRVs) with bias 1, for more formats, on by default in "auto". */
++#include <atomic>
++#include <cstdint>
++#include <cstdlib>
++
++namespace dxmt::mip_drop {
++
++enum class Mode : uint32_t { Off, Auto, Always };
++
++constexpr uint32_t kDefaultThresholdMB = 1536;
++constexpr uint32_t kMinDimension = 1024;  /* both width and height */
++constexpr uint64_t kRequeryMs = 200;      /* headroom is read at most this often */
++/* Headroom sentinels, the same values as mip_clamp's (MB values are >= 0). */
++constexpr int64_t kHeadroomUnknown = -1;      /* never read */
++constexpr int64_t kHeadroomUnavailable = -2;  /* MadeiraCtl op 7 does not work here: stop asking */
++
++inline bool
++EqualsNoCase(const char *v, const char *want) {
++  if (!v)
++    return false;
++  for (; *v && *want; v++, want++) {
++    char c = *v;
++    if (c >= 'A' && c <= 'Z')
++      c = char(c - 'A' + 'a');
++    if (c != *want)
++      return false;
++  }
++  return !*v && !*want;
++}
++
++/* MADEIRA_D3D11_MIP_DROP: 0/off/false/no = Off, 1/always = Always, anything
++ * else (unset, empty, "auto") = Auto. */
++inline Mode
++ParseMode(const char *v) {
++  if (!v || !*v)
++    return Mode::Auto;
++  if (EqualsNoCase(v, "0") || EqualsNoCase(v, "off") || EqualsNoCase(v, "false") || EqualsNoCase(v, "no"))
++    return Mode::Off;
++  if (EqualsNoCase(v, "1") || EqualsNoCase(v, "always"))
++    return Mode::Always;
++  return Mode::Auto;
++}
++
++/* MADEIRA_D3D11_MIP_DROP_MB: a whole number of MB, 0-1048576; unset, empty or
++ * anything else = kDefaultThresholdMB. 0 never drops in auto. */
++inline uint32_t
++ParseThresholdMB(const char *v) {
++  if (!v || !*v)
++    return kDefaultThresholdMB;
++  char *end = nullptr;
++  const long long n = std::strtoll(v, &end, 10);
++  if (!end || *end || n < 0 || n > (1ll << 20))
++    return kDefaultThresholdMB;
++  return uint32_t(n);
++}
++
++enum class Format : uint32_t { None, Bc, Plain };
++
++struct FormatInfo {
++  Format kind;
++  uint32_t texel_bytes;  /* a texel as Metal holds it: after the decode for Bc on a GPU without BC */
++  bool is_signed;
++  uint32_t block_bytes;  /* Bc: a 4x4 block as Metal holds it on a GPU that samples BC */
++};
++
++/* Which DXGI formats may lose their top level. BC1/2/3/4/5/7 (not typeless),
++ * whether the GPU samples them (blocks copied as they are) or not (decoded to
++ * RGBA8, R8 or RG8, and ml1252/ml1256 rebuild a level a copy could not fill
++ * from the one above it). 8-bit unorm/snorm color. A level that cannot be
++ * rebuilt (native BC, 8-bit) stays empty and the sampling guard steps past
++ * it: the texture keeps the resolution it had, never black. Everything else
++ * stays whole: typeless (views reinterpret it), integer, float, packed,
++ * depth, BC6H (no decoder here), B8G8R8X8 (a format of winemetal's own) and
++ * video formats. DXGI values are spelled out because this header includes
++ * no Windows header. */
++inline FormatInfo
++ClassifyFormat(uint32_t dxgi_format) {
++  switch (dxgi_format) {
++  case 71: case 72:   /* BC1_UNORM(_SRGB) */
++    return {Format::Bc, 4, false, 8};
++  case 74: case 75:   /* BC2_UNORM(_SRGB) */
++  case 77: case 78:   /* BC3_UNORM(_SRGB) */
++  case 98: case 99:   /* BC7_UNORM(_SRGB) */
++    return {Format::Bc, 4, false, 16};
++  case 80:            /* BC4_UNORM */
++    return {Format::Bc, 1, false, 8};
++  case 81:            /* BC4_SNORM */
++    return {Format::Bc, 1, true, 8};
++  case 83:            /* BC5_UNORM */
++    return {Format::Bc, 2, false, 16};
++  case 84:            /* BC5_SNORM */
++    return {Format::Bc, 2, true, 16};
++  case 28: case 29:   /* R8G8B8A8_UNORM(_SRGB) */
++  case 87: case 91:   /* B8G8R8A8_UNORM(_SRGB) */
++    return {Format::Plain, 4, false, 0};
++  case 31:            /* R8G8B8A8_SNORM */
++    return {Format::Plain, 4, true, 0};
++  case 49:            /* R8G8_UNORM */
++    return {Format::Plain, 2, false, 0};
++  case 51:            /* R8G8_SNORM */
++    return {Format::Plain, 2, true, 0};
++  case 61:            /* R8_UNORM */
++    return {Format::Plain, 1, false, 0};
++  case 63:            /* R8_SNORM */
++    return {Format::Plain, 1, true, 0};
++  default:
++    return {Format::None, 0, false, 0};
++  }
++}
++
++/* The parts of a D3D11_TEXTURE2D_DESC1 the decision reads (MipLevels already
++ * resolved: 0 means the full chain only before CreateMTLTextureDescriptor). */
++struct Texture2DFacts {
++  uint32_t width, height, mip_levels, array_size, sample_count;
++  uint32_t format;      /* DXGI_FORMAT */
++  uint32_t usage;       /* D3D11_USAGE: 0 DEFAULT, 1 IMMUTABLE */
++  uint32_t bind_flags;  /* D3D11_BIND_*: exactly SHADER_RESOURCE (0x8) */
++  uint32_t cpu_access;
++  uint32_t misc_flags;  /* D3D11_RESOURCE_MISC_*: none at all */
++};
++
++/* May this texture be made without its top level? Only a single 2D texture
++ * that shaders sample and nothing else writes on the GPU: no render target,
++ * depth, UAV or decoder binding, no CPU access, one sample, at least two
++ * levels, 1024x1024 and up. No misc flag at all: GENERATE_MIPS needs the top,
++ * a SHARED* texture is opened at full size by its other user, TILED/TILE_POOL
++ * address tiles, RESOURCE_CLAMP's MinLOD is in the game's levels, GDI and
++ * protected content are not ours to shrink; TEXTURECUBE (and any array) is
++ * left out because the lost-level marks are per level, not per slice. A BC
++ * texture needs a new top that is still whole 4x4 blocks, as the old one
++ * was (Metal's BC levels and every block offset below assume it). */
++inline bool
++Eligible(const Texture2DFacts &t) {
++  if (t.usage != 0 && t.usage != 1)
++    return false;
++  if (t.bind_flags != 0x8u || t.cpu_access || t.misc_flags)
++    return false;
++  if (t.sample_count != 1 || t.array_size != 1 || t.mip_levels < 2)
++    return false;
++  if (t.width < kMinDimension || t.height < kMinDimension)
++    return false;
++  const FormatInfo f = ClassifyFormat(t.format);
++  if (f.kind == Format::None)
++    return false;
++  if (f.kind == Format::Bc && (((t.width >> 1) & 3u) || ((t.height >> 1) & 3u)))
++    return false;
++  return true;
++}
++
++/* Bytes the missing level would have held in Metal (before 0004's lossy
++ * compression halves what is left): the D3D11 mip 0 of one slice, as blocks
++ * where the GPU samples BC, as decoded texels where it does not. */
++inline uint64_t
++DroppedBytes(const FormatInfo &f, uint32_t width, uint32_t height, bool gpu_samples_bc) {
++  if (f.kind == Format::Bc && gpu_samples_bc)
++    return uint64_t((width + 3) / 4) * ((height + 3) / 4) * f.block_bytes;
++  return uint64_t(width) * height * f.texel_bytes;
++}
++
++/* Levels the Metal texture has when the top `bias` are missing. */
++inline uint32_t
++PhysicalMips(uint32_t logical_mips, uint32_t bias) {
++  return logical_mips > bias ? logical_mips - bias : 1;
++}
++
++/* An SRV's MostDetailedMip / MipLevels in the game's levels -> Metal's.
++ * MostDetailedMip 0 becomes level 0, MipLevels shrinks by the levels it had
++ * above the bias, a view of only dropped levels becomes a view of the new
++ * level 0, and ~0u ("all the rest") stays ~0u. `clamped`: the view started
++ * past the last level and was put on it (an invalid view; logged). */
++struct ViewRange {
++  uint32_t most;
++  uint32_t count;
++  bool clamped;
++};
++
++inline ViewRange
++PhysicalViewRange(uint32_t most, uint32_t count, uint32_t logical_mips, uint32_t bias) {
++  ViewRange r = {most, count, false};
++  if (!bias)
++    return r;
++  const uint32_t phys_mips = PhysicalMips(logical_mips, bias);
++  r.most = most > bias ? most - bias : 0;
++  if (count != ~0u) {
++    const uint32_t drop = most < bias ? bias - most : 0;
++    r.count = count > drop ? count - drop : 1;
++  }
++  if (r.most >= phys_mips) {
++    r.most = phys_mips - 1;
++    r.count = 1;
++    r.clamped = true;
++  }
++  return r;
++}
++
++/* One copied subresource (CopySubresourceRegion, each subresource of
++ * CopyResource, ResolveSubresource of one sample) between textures whose top
++ * `src_bias` / `dst_bias` levels are missing: the game's levels in, Metal's
++ * out. A level that does not exist on either side is never read or written.
++ * When only the source level is missing, the destination level exists but
++ * gets nothing: `dst_lost`, and the caller marks it lost (sampling steps past
++ * it until it is written; see FirstSampledLevel). */
++struct CopyPlan {
++  bool copy;
++  bool dst_lost;
++  uint32_t src_level, dst_level;
++};
++
++inline CopyPlan
++PlanCopy(uint32_t src_mip, uint32_t src_bias, uint32_t dst_mip, uint32_t dst_bias) {
++  CopyPlan p = {false, false, 0, 0};
++  if (src_mip < src_bias || dst_mip < dst_bias) {
++    p.dst_lost = dst_mip >= dst_bias;
++    p.dst_level = p.dst_lost ? dst_mip - dst_bias : 0;
++    return p;
++  }
++  p.copy = true;
++  p.src_level = src_mip - src_bias;
++  p.dst_level = dst_mip - dst_bias;
++  return p;
++}
++
++/* The first Metal level a view of levels [base, end) should sample, given the
++ * texture's lost levels (bit n = level n is empty: a copy from a missing
++ * level). ml1252 only stepped past a lost run at the top; a lost level BELOW
++ * a filled one (a hole: Unreal's streaming copied a dropped texture's shared
++ * mips into one that kept its top, or grew one by two levels) was sampled as
++ * black at middle distance. Step past the deepest lost level that still has
++ * a level below it in the view: blurrier until the hole is refilled, never
++ * black. A lost last level cannot be stepped past and is left. */
++inline uint32_t
++FirstSampledLevel(uint32_t lost, uint32_t base, uint32_t end) {
++  if (end > 32)
++    end = 32;
++  uint32_t start = base;
++  for (uint32_t l = base; l + 1 < end; l++)
++    if ((lost >> l) & 1u)
++      start = l + 1;
++  return start;
++}
++
++/* Must the headroom be read again? Always the first time, then once
++ * kRequeryMs have passed since the last reading, never once it proved
++ * unavailable. A reading taken by another thread a moment "later" than
++ * `now_ms` does not count as stale. */
++inline bool
++ShouldRequery(int64_t last_mb, uint64_t last_ms, uint64_t now_ms) {
++  if (last_mb == kHeadroomUnavailable)
++    return false;
++  if (last_mb == kHeadroomUnknown)
++    return true;
++  return now_ms >= last_ms + kRequeryMs;
++}
++
++/* Does a texture made now lose its top level? Auto: only while the headroom
++ * reading is under the threshold; an unknown or unavailable reading never. */
++inline bool
++Drops(Mode mode, int64_t headroom_mb, uint32_t threshold_mb) {
++  switch (mode) {
++  case Mode::Always:
++    return true;
++  case Mode::Auto:
++    return headroom_mb >= 0 && uint64_t(headroom_mb) < threshold_mb;
++  default:
++    return false;
++  }
++}
++
++/* The last headroom reading, shared by every thread that creates textures.
++ * Two threads may both read when it goes stale; that costs one extra
++ * MadeiraCtl call, nothing else. */
++class HeadroomCache {
++public:
++  template <typename Query>
++  int64_t
++  get(uint64_t now_ms, Query &&query) {
++    int64_t mb = mb_.load(std::memory_order_relaxed);
++    if (ShouldRequery(mb, at_ms_.load(std::memory_order_relaxed), now_ms)) {
++      mb = query();
++      at_ms_.store(now_ms, std::memory_order_relaxed);
++      mb_.store(mb, std::memory_order_relaxed);
++    }
++    return mb;
++  }
++
++private:
++  std::atomic<int64_t> mb_{kHeadroomUnknown};
++  std::atomic<uint64_t> at_ms_{0};
++};
++
++/* Log the first four, then each power of two. */
++inline bool
++ShouldLog(uint64_t n) {
++  return n && (n <= 4 || (n & (n - 1)) == 0);
++}
++
++} // namespace dxmt::mip_drop
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index 849641d..15720ed 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -205,6 +205,12 @@ public:
+     std::shared_lock<dxmt::shared_mutex> lock(mutex_);
+     return viewDescriptors_[view].firstMiplevel;
+   }
++  /* Madeira (0005): how many PHYSICAL levels a view has (see mip_drop::FirstSampledLevel) */
++  uint32_t
++  miplevelCount(TextureViewKey view) {
++    std::shared_lock<dxmt::shared_mutex> lock(mutex_);
++    return viewDescriptors_[view].miplevelCount;
++  }
+ 
+   WMTTextureType
+   textureType(TextureViewKey view) {
