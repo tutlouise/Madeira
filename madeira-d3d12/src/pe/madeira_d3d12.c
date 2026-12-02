@@ -472,6 +472,13 @@ struct mad_device {
     obj_handle_t clr_vs, clr_fs[4], clr_dss[4]; int clr_state; SRWLOCK clr_lock;
     struct { UINT64 key; obj_handle_t pso; } clr_pso[32]; unsigned nclr_pso;
     LONG64 hp_live_bytes, hp_total_bytes; LONG hp_textures, hp_fallbacks;
+    /* d3d12-evict (RESIDENCY, after the heaps): ev_lock guards every object's struct mad_evs and the
+     * worker's queue. It is never held across a GPU wait, a copy, or a call that takes another lock;
+     * ev_cv wakes threads waiting for an object to leave BUSY, ev_work the worker. */
+    CRITICAL_SECTION ev_lock; CONDITION_VARIABLE ev_cv, ev_work;
+    struct mad_evq { void *obj; int heap; } *evq; unsigned nevq, evq_cap;   /* each entry holds a reference */
+    HANDLE ev_thread; volatile LONG ev_quit;
+    obj_handle_t ev_queue;   /* a Metal queue of its own for the copies, which never wait behind the game's work */
 };
 static LONG g_tview_live, g_tview_made, g_xview_live;   /* ml1126 */
 static LONG g_resolve_locked, g_resolve_miss;   /* ml1132: address lookups that took live_lock */
@@ -1168,6 +1175,27 @@ static void mad_note_sampler(struct mad_device *d, obj_handle_t smp) {
  * DXMT's ring allocator uses and the one the remote shadow machinery already
  * understands. DEFAULT is GPU-private and deliberately not mappable. */
 struct mad_memheap;
+/* d3d12-evict: one pageable object's residency, in every resource and heap (see RESIDENCY,
+ * after the heaps). All zero = resident and never evicted. Everything but `away` and `pass`
+ * changes under the device's ev_lock; `away` is read without it by the encoders. */
+enum { MAD_EV_IN, MAD_EV_QUEUED, MAD_EV_BUSY, MAD_EV_OUT };
+struct mad_evs {
+    LONG state;          /* MAD_EV_*: QUEUED = waiting for the worker, still resident; BUSY = one thread is moving it
+                          * (nobody else touches it until it leaves BUSY); OUT = its copy is in `stage`, its Metal
+                          * memory is volatile and out of the residency set */
+    LONG rcm1;           /* D3D12's residency count minus one: 0 at creation, +1 per MakeResident, -1 per Evict,
+                          * never below -1 (evicted) */
+    volatile LONG away;  /* out of the residency set and skipped by the useResource lists (a heap's placed resources
+                          * carry it with the heap) */
+    LONG cancel;         /* BUSY and not yet copying: MakeResident or a placement wants it back */
+    LONG moving;         /* BUSY and copying: a MakeResident waits for the copy */
+    LONG must_copy;      /* a copy back failed: the next MakeResident copies whatever Metal answers */
+    LONG placing;        /* a heap: CreatePlacedResource calls in progress (the worker leaves it alone) */
+    LONG pass;           /* mad_ev_heap_views: this placed resource was seen in that pass */
+    obj_handle_t stage;  /* the copy (MadeiraCtl op 31), while OUT */
+    obj_handle_t alias;  /* a heap: one buffer over its whole memory, from eviction to restore */
+    UINT64 bytes;        /* what the copy holds */
+};
 struct mad_resource {
     ID3D12Resource2Vtbl *vtbl;   /* ml886: Resource2-sized slot table */
     LONG refs;
@@ -1220,6 +1248,7 @@ struct mad_resource {
     unsigned nxview, xview_cap;
     UINT64 reserved_bytes;   /* d3d12-tiled-resources: created by CreateReservedResource (fully backed), its tiles x 64 KB */
     UINT64 metal_bytes;      /* madeira-bcd metal-gap: a standalone texture, as Metal sizes it (0 = not counted) */
+    struct mad_evs ev;       /* d3d12-evict */
 };
 /* srv_res / uav_res membership, O(1) through the resource's slot (the linear
  * scan it replaces ran over ~15,000 textures on every view creation). */
@@ -1475,6 +1504,9 @@ static void mad_mheap_reclaim(struct mad_device *d, int all);   /* ml1148 */
 struct mad_rootsig;
 static UINT mad_root_layout(const struct mad_rootsig *rs, UINT offsets[32]);
 static int mad_tiled_on(void);   /* d3d12-tiled-resources (opt-in), see TILED RESOURCES */
+static void mad_ev_res_gone(struct mad_resource *r);   /* d3d12-evict, see RESIDENCY */
+static int mad_ev_heap_gone(struct mad_memheap *h);
+static void mad_ev_stop(struct mad_device *d);
 
 static HRESULT mad_creation_failure(struct mad_device *d, const char *what) {
     if (d && !d->device_lost && MTLDevice_recommendedMaxWorkingSetSize(d->mtl_device) == 0) {
@@ -9089,13 +9121,14 @@ tess_go:
         dl_tail = (struct wmtcmd_base *)&ur[nur]; nur++; } } while (0)
         AcquireSRWLockShared(&dev->list_lock);   /* views are created and released on other threads */
         ml1302_held = 1;
+        /* d3d12-evict: never an evicted object (its memory may be gone; see RESIDENCY) */
         for (i = 0; i < dev->nsrv && nur < 256; i++) {
             struct mad_resource *r = dev->srv_res[i];
-            if (r) MAD_USE_DL(r->texture ? r->texture : r->buffer, WMTResourceUsageRead);
+            if (r && !r->ev.away) MAD_USE_DL(r->texture ? r->texture : r->buffer, WMTResourceUsageRead);
         }
         for (i = 0; i < dev->nuav && nur < 256; i++) {
             struct mad_resource *r = dev->uav_res[i];
-            if (r) MAD_USE_DL(r->texture ? r->texture : r->buffer, WMTResourceUsageRead | WMTResourceUsageWrite);
+            if (r && !r->ev.away) MAD_USE_DL(r->texture ? r->texture : r->buffer, WMTResourceUsageRead | WMTResourceUsageWrite);
         }
 #undef MAD_USE_DL
         if (dl_head) {   /* after the pipeline, before every draw command of this batch */
@@ -10026,8 +10059,8 @@ static void exec_dispatch(struct mad_exec *e, const struct mad_cmd *c) {
     }
     const int ml1060_cskip = dev->resset && dev->nsrv > 256;   /* same reasoning as exec_draw */
     if (!ml1060_cskip) AcquireSRWLockShared(&dev->list_lock);
-    for (i = 0; !ml1060_cskip && i < dev->nsrv && nur < 256; i++) { struct mad_resource *r = dev->srv_res[i]; if (r) MAD_CUSE(r->texture ? r->texture : r->buffer, WMTResourceUsageRead); }
-    for (i = 0; !ml1060_cskip && i < dev->nuav && nur < 256; i++) { struct mad_resource *r = dev->uav_res[i]; if (r) MAD_CUSE(r->texture ? r->texture : r->buffer, (enum WMTResourceUsage)(WMTResourceUsageRead | WMTResourceUsageWrite)); }
+    for (i = 0; !ml1060_cskip && i < dev->nsrv && nur < 256; i++) { struct mad_resource *r = dev->srv_res[i]; if (r && !r->ev.away) MAD_CUSE(r->texture ? r->texture : r->buffer, WMTResourceUsageRead); }   /* d3d12-evict: never an evicted one */
+    for (i = 0; !ml1060_cskip && i < dev->nuav && nur < 256; i++) { struct mad_resource *r = dev->uav_res[i]; if (r && !r->ev.away) MAD_CUSE(r->texture ? r->texture : r->buffer, (enum WMTResourceUsage)(WMTResourceUsageRead | WMTResourceUsageWrite)); }
     InterlockedExchangeAdd(&g_es_use_n, (LONG)nur);   /* madeira-bcd: encode split */
 #undef MAD_CUSE
     if (c->kind == MC_DISPATCH_INDIRECT) {
@@ -12009,6 +12042,7 @@ static ULONG STDMETHODCALLTYPE device_Release(ID3D12Device *This) {
     struct mad_device *d = (struct mad_device *)This;
     LONG n = InterlockedDecrement(&d->refs);
     if (n == 0) { mad_pd_purge(This);   /* ml1143 */
+        mad_ev_stop(d);   /* d3d12-evict: first, it uses the queues, the timeline and the fence lock */
         /* ml1064: the fence worker holds a raw pointer to this device (ph-rdr31
          * re-created the device on the way back to the menu and destroyed the old
          * one under a live worker). Drain it before anything is freed. */
@@ -12039,6 +12073,7 @@ static ULONG STDMETHODCALLTYPE device_Release(ID3D12Device *This) {
             if (d->ds_scratch) NSObject_release(d->ds_scratch);   /* exec_copy_aspect */
             free(d->theaps); free(d->hret);
             DeleteCriticalSection(&d->heap_lock);
+            DeleteCriticalSection(&d->ev_lock);   /* d3d12-evict: mad_ev_stop ran first; an evicted object freed later takes no lock */
         }
         /* Only after the heap reclaim above, which reads the GPU timeline
          * through it (mad_gpu_completed). Released first, a device created and
@@ -13389,7 +13424,7 @@ static UINT64 mad_texture_view_id(struct mad_device *d, struct mad_resource *r, 
     if (!mad_view_grow(r, (void **)&r->xview, &r->xview_cap, r->nxview + 1, sizeof *r->xview)) {
         NSObject_release(tex); LeaveCriticalSection(&d->view_lock); return r->gpu_resource_id;
     }
-    mad_resident(d, tex);
+    if (!r->ev.away) mad_resident(d, tex);   /* d3d12-evict: a view of a texture in an evicted heap joins the set when the heap comes back (mad_ev_heap_views, also under view_lock) */
     InterlockedIncrement(&g_xview_live);   /* ml1126 */
     k = r->nxview;
     r->xview[k].type = (UINT)want; r->xview[k].lvl0 = lvl0; r->xview[k].nlvl = nlvl; r->xview[k].sl0 = sl0; r->xview[k].nsl = nsl;
@@ -14686,6 +14721,7 @@ static ULONG STDMETHODCALLTYPE res_Release(ID3D12Resource *This) {
     if (n == 0) { mad_pd_purge(This);   /* ml1143 */
         /* The backend owns the storage, so releasing the buffer is the whole
          * teardown; there is no separate free to order against it. */
+        mad_ev_res_gone(r);   /* d3d12-evict: an evicted buffer's copy goes with it */
         mad_untrack(r->owner, r);
         if (r->owner) {   /* ml920: srv_res / uav_res kept freed resources; the residency
                            * loops read r->texture from them, and a longer walk
@@ -14713,7 +14749,7 @@ static ULONG STDMETHODCALLTYPE res_Release(ID3D12Resource *This) {
         }
         if (r->cpu) mad_tvs_forget(r);   /* madeira-bcd typed-view-shadow: before its memory goes */
         { unsigned k; for (k = 0; k < r->ntview; k++) if (r->tview[k].tex) { NSObject_release(r->tview[k].tex); InterlockedDecrement(&g_tview_live); } }   /* ml905; ml1126: never set members */
-        { unsigned k; for (k = 0; k < r->nxview; k++) if (r->xview[k].tex) { mad_unresident(r->owner, r->xview[k].tex); NSObject_release(r->xview[k].tex); InterlockedDecrement(&g_xview_live); } }   /* ml913 */
+        { unsigned k; for (k = 0; k < r->nxview; k++) if (r->xview[k].tex) { if (!r->ev.away) mad_unresident(r->owner, r->xview[k].tex); NSObject_release(r->xview[k].tex); InterlockedDecrement(&g_xview_live); } }   /* ml913; d3d12-evict: an away one left the set already */
         if (r->metal_bytes) {   /* madeira-bcd metal-gap */
             InterlockedExchangeAdd64(&g_sa_tex_bytes, -(LONG64)r->metal_bytes);
             InterlockedExchangeAdd64(&g_sa_tex_logical, -(LONG64)r->acct_bytes);
@@ -14721,7 +14757,7 @@ static ULONG STDMETHODCALLTYPE res_Release(ID3D12Resource *This) {
         }
         if (r->acct_bytes) mad_acct(r, r->acct_cat, r->acct_bytes, -1);   /* ml1057 */
         if (r->reserved_bytes) { InterlockedExchangeAdd64(&g_reserved_live_bytes, -(LONG64)r->reserved_bytes); InterlockedDecrement(&g_reserved_live_n); }   /* d3d12-tiled-resources census */
-        if (r->buffer && !r->placed_heap) mad_unresident(r->owner, r->buffer);
+        if (r->buffer && !r->placed_heap && !r->ev.away) mad_unresident(r->owner, r->buffer);   /* d3d12-evict: an evicted one left the set already */
         if (r->texture && !r->borrowed && !r->hp_used && !r->placed_heap) mad_unresident(r->owner, r->texture);
         if (r->hp_used && r->owner) mad_hp_release(r->owner, r);   /* ml1072: block returns after the GPU is done with it */
         { unsigned k; for (k = 0; k < r->nview_old; k++) free(r->view_old[k]); free(r->tview); free(r->tvh); free(r->xview); }
@@ -14917,6 +14953,7 @@ struct mad_memheap {
     D3D12_HEAP_DESC desc;
     obj_handle_t mtl;   /* ml1145: the Metal placement heap, or 0 */
     SRWLOCK pl_lock; struct mad_resource **pl; unsigned npl, pl_cap; unsigned serial;   /* madeira-bcd: what is placed in it */
+    struct mad_evs ev;   /* d3d12-evict */
 };
 static LONG g_res_serial, g_heap_serial;
 /* madeira-bcd: placed-resource registry per heap, for the alias report. */
@@ -15270,6 +15307,12 @@ static ULONG STDMETHODCALLTYPE memheap_Release(ID3D12Heap *This) {
         if (h->mtl) {   /* ml1145: every placed resource held a reference, so none is left; ml1148: but the GPU may still hold them */
             struct mad_device *hd = h->device; int queued = 0;
             InterlockedExchangeAdd64(&g_mheap_bytes, -(LONG64)h->desc.SizeInBytes);   /* madeira-bcd metal-gap: queued frees are counted apart */
+            if (mad_ev_heap_gone(h)) {   /* d3d12-evict: evicted, so out of the residency set and of every command buffer since its copy */
+                NSObject_release(h->mtl); h->mtl = 0;
+                free(h->pl);
+                free(o);
+                return 0;
+            }
             EnterCriticalSection(&hd->heap_lock);
             if (mad_grow((void **)&hd->mhret, &hd->mhret_cap, hd->nmhret + 1, sizeof *hd->mhret)) {
                 hd->mhret[hd->nmhret].heap = h->mtl; hd->mhret[hd->nmhret].serial = (UINT64)hd->gpu_serial; hd->mhret[hd->nmhret].mem = NULL; hd->nmhret++; queued = 1;
@@ -15337,6 +15380,618 @@ static HRESULT STDMETHODCALLTYPE device_CreateHeap(ID3D12Device *This, const D3D
     return hr;
 }
 
+/* ---- RESIDENCY: ID3D12Device::Evict / MakeResident (d3d12-evict) -----------
+ * On an 8 GB iPhone the app is stopped at about 6.1 GB of phys_footprint. GTA V
+ * Enhanced took Metal from 540 MB to 2.1 GB in ten minutes and the footprint to the
+ * limit; shown a shrinking video budget it shed only ~90 MB, then froze (2026-11-29).
+ * On Windows the OS pages evicted objects out, and engines count on it: Unreal's
+ * D3D12 RHI evicts heaps unused for over a minute once it is above ~70 % of its
+ * budget. Evict and MakeResident were E_NOTIMPL stubs here, so nothing ever left.
+ *
+ * XNU charges neither file-backed pages (dirty ones included: the ml1076 canary
+ * wrote 512 MB through a file mapping for +2 MB of footprint) nor purgeable memory
+ * in the volatile or empty state to phys_footprint. So an evicted object is copied
+ * by the GPU into a staging buffer over a MAP_SHARED mapping of an unlinked,
+ * preallocated file (winemetal's MadeiraCtl op 31, build/dxmt-patches/0006), and its
+ * Metal memory is then made VOLATILE (op 30): out of the footprint at once, its
+ * pages kept until the system wants them. MakeResident makes it non-volatile again;
+ * Metal answers with the state it had, and unless that was "volatile" (the system
+ * emptied it, or anything unexpected) the copy is put back. Then the copy goes.
+ * Volatile rather than empty: it leaves the footprint just the same, and a
+ * MakeResident soon after an Evict has nothing to copy back.
+ *
+ * What moves:
+ *  - a DEFAULT heap backed by a Metal placement heap (ml1145): its whole memory,
+ *    through one buffer placed over it at offset 0. Metal sets purgeability for a
+ *    heap as a whole ("Heaps can be marked purgeable but its resources cannot",
+ *    MTLHeap setPurgeableState). With only buffers placed in it, its bytes are
+ *    exactly their contents, and aliased placements need no choice of which one
+ *    holds the data. A heap holding TEXTURES moves only with d3d12-evict = 2: the
+ *    same copy should keep them too (each texture's layout and compression data lie
+ *    in its own range of the heap, heapTextureSizeAndAlign counts them, and go back
+ *    to the same GPU addresses), but Apple does not document a texture surviving a
+ *    round trip of its heap's raw bytes, and it is untried here; the log line counts
+ *    what = 2 would move.
+ *  - a committed DEFAULT buffer on Metal's own private memory, of 1 MB or more.
+ * What stays resident (each Evict request of it is counted in the log line):
+ *  - committed textures: a copy out and back needs a texel copy per level and slice,
+ *    a stencil plane winemetal cannot write back (its buffer-to-texture copy takes
+ *    no blit options) and none exists for MSAA; the small ones share the runtime's
+ *    texture heaps (ml1072), which only purge whole. A later step.
+ *  - CPU-visible buffers and heaps: the game may still hold a pointer from an old
+ *    Map and the runtime reads them (typed-view shadows, the upload guard), and
+ *    touching purged memory faults. Those of 8 MB and up live on our own storage,
+ *    file-backed when the swap tier is on (ml1154).
+ *  - buffers on our own storage already (default-buffer-swap), placed and reserved
+ *    resources (their heap's residency is theirs), anything under 1 MB, descriptor
+ *    and query heaps, and everything when winemetal has no op 30 (remote mode, or a
+ *    DXMT without the patch) or the queue has no residency set.
+ *
+ * Nothing records which command buffers name which resource (descriptor tables hold
+ * ids), so an object is copied only once the GPU has passed everything committed
+ * after it was marked away. The worker thread does it, never the game's: (1) marks
+ * it `away` (the device-wide useResource lists skip it, and a heap's placed
+ * resources), takes it and every texture view over a heap out of the residency set
+ * and commits the set; (2) flushes every queue (a replay holds its queue's
+ * submit_lock for the whole list, so one in progress is committed too); (3) reads
+ * the last committed serial under fence_lock and waits on the device's timeline
+ * event (ml1061) until the GPU passes it, holding no lock, in 100 ms slices for at
+ * most 30 s; (4) copies on a Metal queue of its own and waits for that command
+ * buffer; (5) makes it volatile. A MakeResident while it waits for the GPU takes it
+ * back at once; during the copy it waits for the copy. Any failure on the way puts
+ * it back as it was: no purge without a complete copy.
+ *
+ * Counting follows Microsoft's ID3D12Device::MakeResident remarks: "MakeResident is
+ * ref-counted, such that Evict must be called the same amount of times as
+ * MakeResident before Evict takes effect. Objects that support residency are made
+ * resident during creation, so a single Evict call will actually evict the object."
+ * The count starts at 1 and never goes below 0: a second Evict, or a MakeResident of
+ * a resident object, changes only the count. CreatePlacedResource into an evicted
+ * heap (D3D12 allows it) brings the heap back first, its count staying at 0.
+ * madeira.cfg d3d12-evict = 1 (default) as above, 2 = heaps holding textures too,
+ * 0 = Evict and MakeResident answer E_NOTIMPL as the stubs did and
+ * EnqueueMakeResident signals at once. Untried on a phone as of this change: the
+ * [d3d12-evict] line says what moved and what it cost. */
+#define MAD_EV_MIN_BYTES (1ull << 20)
+#define MAD_PURGE_NONVOLATILE 2   /* MTLPurgeableState */
+#define MAD_PURGE_VOLATILE 3
+enum { MAD_EVK_NONE, MAD_EVK_HEAP, MAD_EVK_BUF };
+enum { MAD_EVW_MOVES, MAD_EVW_TEX, MAD_EVW_CPU, MAD_EVW_OTHER };
+static int g_ev_mode = -1, g_ev_ops = -1;
+static volatile LONG g_ev_out_n, g_ev_evicted, g_ev_back, g_ev_kept, g_ev_copied, g_ev_cancelled, g_ev_failed, g_ev_events;
+static volatile LONG g_ev_left[4];   /* Evict requests left resident, by MAD_EVW_* */
+static volatile LONG64 g_ev_out_bytes, g_ev_left_tex_bytes;
+static volatile LONG g_ev_texheap; static volatile LONG64 g_ev_texheap_bytes;   /* heaps that stayed because they hold textures (d3d12-evict = 1) */
+static DWORD WINAPI mad_ev_worker(void *arg);
+static int mad_ev_on(void) {   /* 0 off, 1 on, 2 heaps holding textures too */
+    if (g_ev_mode < 0) {
+        long long v = mad_cfg_int_pe("d3d12-evict", 1);   /* 1 = Evict moves DEFAULT heaps without textures and committed GPU-only buffers to file-backed storage, off the jetsam footprint, and MakeResident brings them back; 2 = heaps holding textures too (untried); 0 = both answer E_NOTIMPL, as before */
+        int m = v <= 0 ? 0 : v >= 2 ? 2 : 1;
+        d3d12_log("[d3d12-evict] d3d12-evict = %d (%s)\n", m,
+                  m == 2 ? "Evict moves DEFAULT heaps, textures in them too, and committed GPU-only buffers of 1 MB and up to file-backed storage; MakeResident brings them back"
+                  : m ? "Evict moves DEFAULT heaps without textures and committed GPU-only buffers of 1 MB and up to file-backed storage; MakeResident brings them back"
+                      : "Evict and MakeResident answer E_NOTIMPL, EnqueueMakeResident signals at once");
+        MemoryBarrier();
+        g_ev_mode = m;
+    }
+    return g_ev_mode;
+}
+/* A live texture is placed in the heap. The worker asks as it takes the heap (under ev_lock with
+ * `placing` at 0, so no placement is running or can start before it leaves BUSY). */
+static int mad_ev_heap_textures(struct mad_memheap *h) {
+    unsigned i;
+    int any = 0;
+    AcquireSRWLockShared(&h->pl_lock);
+    for (i = 0; i < h->npl && !any; i++) any = h->pl[i]->texture != 0;
+    ReleaseSRWLockShared(&h->pl_lock);
+    return any;
+}
+static UINT mad_ev_purge(obj_handle_t h, UINT state) {   /* MadeiraCtl op 30: the purgeable state it had, 0 = not done */
+    struct madeira_ctl_args a;
+    memset(&a, 0, sizeof a); a.op = 30; a.ptr = (UINT64)h; a.len = state;
+    MadeiraCtl(&a);
+    return a.ret;
+}
+static int mad_ev_ops(void) {
+    if (g_ev_ops < 0) {
+        int ok = mad_ev_purge(0, 0) == 1;   /* the probe */
+        if (!ok) d3d12_log("[d3d12-evict] winemetal answers no MadeiraCtl op 30 (no build/dxmt-patches/0006, or remote mode): everything stays resident\n");
+        MemoryBarrier();
+        g_ev_ops = ok;
+    }
+    return g_ev_ops;
+}
+struct mad_ev_stage_req { UINT64 device, length, buffer, reserved; };   /* winemetal's struct madeira_evict_stage_req */
+static obj_handle_t mad_ev_stage_new(struct mad_device *d, UINT64 len) {   /* MadeiraCtl op 31 */
+    struct madeira_ctl_args a; struct mad_ev_stage_req r;
+    memset(&r, 0, sizeof r); r.device = (UINT64)d->mtl_device; r.length = len;
+    memset(&a, 0, sizeof a); a.op = 31; a.ptr = (UINT64)(ULONG_PTR)&r; a.len = sizeof r;
+    MadeiraCtl(&a);
+    return a.ret == 1 ? (obj_handle_t)r.buffer : 0;
+}
+static UINT64 mad_ev_avail(void) {   /* MadeiraCtl op 7: os_proc_available_memory(), 0 = unknown */
+    struct madeira_ctl_args a;
+    memset(&a, 0, sizeof a); a.op = 7;
+    MadeiraCtl(&a);
+    return a.ret == 1 ? a.len : 0;
+}
+/* One buffer-to-buffer copy on the eviction queue, waited for. The caller has a pool. */
+static int mad_ev_copy(struct mad_device *d, obj_handle_t src, obj_handle_t dst, UINT64 len) {
+    struct wmtcmd_blit_copy_from_buffer_to_buffer c;
+    obj_handle_t cb, enc;
+    enum WMTCommandBufferStatus st;
+    if (!d->ev_queue || !src || !dst || !len) return 0;
+    cb = MTLCommandQueue_commandBuffer(d->ev_queue);
+    if (!cb) return 0;
+    NSObject_retain(cb);
+    enc = MTLCommandBuffer_blitCommandEncoder(cb);
+    if (!enc) { NSObject_release(cb); return 0; }
+    memset(&c, 0, sizeof c);
+    c.type = WMTBlitCommandCopyFromBufferToBuffer;
+    c.src = src; c.src_offset = 0; c.dst = dst; c.dst_offset = 0; c.copy_length = len;
+    MTLBlitCommandEncoder_encodeCommands(enc, (const struct wmtcmd_base *)&c);
+    MTLCommandEncoder_endEncoding(enc);
+    MTLCommandBuffer_commit(cb);
+    MTLCommandBuffer_waitUntilCompleted(cb);
+    st = MTLCommandBuffer_status(cb);
+    NSObject_release(cb);
+    return st == WMTCommandBufferStatusCompleted;
+}
+/* Our pageable objects: the residency record and device; NULL for anything else (descriptor
+ * and query heaps, another runtime's object). *kind says whether Evict can move it; when it
+ * cannot, *why = MAD_EVW_TEX / CPU / OTHER. */
+static struct mad_evs *mad_ev_of(ID3D12Pageable *p, struct mad_device **dev, int *kind, int *why, UINT64 *bytes) {
+    const void *vt;
+    *dev = NULL; *kind = MAD_EVK_NONE; *why = MAD_EVW_OTHER; *bytes = 0;
+    if (!p) return NULL;
+    vt = ((const struct mad_obj *)p)->vtbl;
+    if (vt == (const void *)&g_memheap_vtbl) {
+        struct mad_memheap *h = (struct mad_memheap *)p;
+        if (!h->device) return NULL;
+        *dev = h->device; *bytes = h->desc.SizeInBytes;
+        if (h->mtl && h->desc.SizeInBytes >= MAD_EV_MIN_BYTES) *kind = MAD_EVK_HEAP;
+        else if (!h->mtl && h->desc.Properties.Type != D3D12_HEAP_TYPE_DEFAULT) *why = MAD_EVW_CPU;
+        return &h->ev;
+    }
+    if (vt == (const void *)&g_res_vtbl) {
+        struct mad_resource *r = (struct mad_resource *)p;
+        if (!r->owner) return NULL;
+        *dev = r->owner;
+        if (r->placed_heap) *bytes = r->placed_size;   /* follows its heap */
+        else if (r->texture) { *why = MAD_EVW_TEX; *bytes = r->metal_bytes ? r->metal_bytes : r->hp_used ? r->hp_size : r->acct_bytes; }
+        else if (r->cpu || r->heap != D3D12_HEAP_TYPE_DEFAULT) { *why = MAD_EVW_CPU; *bytes = r->size; }
+        else {
+            *bytes = r->size ? r->size : 1;
+            if (r->buffer && !r->own_mem && !r->reserved_bytes && !r->borrowed && *bytes >= MAD_EV_MIN_BYTES) *kind = MAD_EVK_BUF;
+        }
+        return &r->ev;
+    }
+    return NULL;
+}
+static struct mad_evs *mad_ev_rec(const struct mad_evq *e) {
+    return e->heap ? &((struct mad_memheap *)e->obj)->ev : &((struct mad_resource *)e->obj)->ev;
+}
+static void mad_ev_unref(const struct mad_evq *e) {   /* never under ev_lock: it may be the last reference */
+    if (e->heap) memheap_Release((ID3D12Heap *)e->obj);
+    else res_Release((ID3D12Resource *)e->obj);
+}
+static void mad_ev_report(const char *tail) {   /* first 4 events, then powers of two */
+    LONG k = InterlockedIncrement(&g_ev_events);
+    if (k > 4 && (k & (k - 1))) return;
+    d3d12_log("[d3d12-evict] %ld objects evicted (%lld MB out of the footprint), %ld made resident again (%ld kept by Metal, %ld copied back), "
+              "%ld left resident (%ld private textures, %lld MB; %ld heaps holding textures, %lld MB, which d3d12-evict = 2 moves; %ld CPU-visible; %ld other); "
+              "%s; %ld evicted in all, %ld taken back before they left, %ld could not leave\n",
+              (long)g_ev_out_n, (long long)(g_ev_out_bytes >> 20), (long)g_ev_back, (long)g_ev_kept, (long)g_ev_copied,
+              (long)(g_ev_left[MAD_EVW_TEX] + g_ev_left[MAD_EVW_CPU] + g_ev_left[MAD_EVW_OTHER] + g_ev_texheap), (long)g_ev_left[MAD_EVW_TEX],
+              (long long)(g_ev_left_tex_bytes >> 20), (long)g_ev_texheap, (long long)(g_ev_texheap_bytes >> 20),
+              (long)g_ev_left[MAD_EVW_CPU], (long)g_ev_left[MAD_EVW_OTHER], tail,
+              (long)g_ev_evicted, (long)g_ev_cancelled, (long)g_ev_failed);
+}
+static void mad_ev_refused(const struct mad_evq *e, UINT64 bytes, const char *why) {
+    static volatile LONG said;
+    if (InterlockedIncrement(&said) > 16) return;
+    if (e->heap) d3d12_log("[d3d12-evict] heap%u (%llu MB) stays resident: %s\n", ((const struct mad_memheap *)e->obj)->serial,
+                           (unsigned long long)(bytes >> 20), why);
+    else d3d12_log("[d3d12-evict] r#%u buffer (%llu MB) stays resident: %s\n", ((const struct mad_resource *)e->obj)->serial,
+                   (unsigned long long)(bytes >> 20), why);
+}
+/* A heap's placed resources leave (leave = 1) or rejoin (0) with it: each is flagged `away`
+ * and its texture views, the residency set's only members over a heap's memory, are taken out
+ * or added again, under view_lock (mad_texture_view_id looks at `away` and adds a view under
+ * it). Each is held by a reference while it is worked on (res_Release frees its views before
+ * it leaves the heap's list), up to 64 per pass, so no lock is taken under pl_lock. Only the
+ * heap's BUSY owner calls this, and no placement runs meanwhile (see mad_ev_place_begin). */
+static void mad_ev_heap_views(struct mad_memheap *h, LONG leave) {
+    static volatile LONG token;
+    struct mad_device *d = h->device;
+    struct mad_resource *held[64];
+    LONG t = InterlockedIncrement(&token);
+    unsigned n, i, k;
+    do {
+        n = 0;
+        AcquireSRWLockShared(&h->pl_lock);
+        for (i = 0; i < h->npl && n < 64; i++) {
+            struct mad_resource *r = h->pl[i]; LONG refs;
+            if (r->ev.pass == t) continue;
+            r->ev.pass = t;
+            do { refs = r->refs; } while (refs > 0 && InterlockedCompareExchange(&r->refs, refs + 1, refs) != refs);
+            if (refs > 0) held[n++] = r;   /* one already being destroyed takes its views out of the set itself */
+        }
+        ReleaseSRWLockShared(&h->pl_lock);
+        for (i = 0; i < n; i++) {
+            struct mad_resource *r = held[i];
+            EnterCriticalSection(&d->view_lock);
+            InterlockedExchange(&r->ev.away, leave);
+            for (k = 0; k < r->nxview; k++)
+                if (r->xview[k].tex) { if (leave) mad_unresident(d, r->xview[k].tex); else mad_resident(d, r->xview[k].tex); }
+            LeaveCriticalSection(&d->view_lock);
+        }
+        for (i = 0; i < n; i++) res_Release((ID3D12Resource *)held[i]);
+    } while (n);
+}
+/* The object leaves (1) or rejoins (0) the residency set and the useResource lists. Its BUSY owner only. */
+static void mad_ev_residency(struct mad_device *d, const struct mad_evq *e, LONG leave) {
+    if (e->heap) {
+        struct mad_memheap *h = e->obj;
+        InterlockedExchange(&h->ev.away, leave);
+        if (leave) mad_unresident(d, h->mtl); else mad_resident(d, h->mtl);
+        mad_ev_heap_views(h, leave);
+    } else {
+        struct mad_resource *r = e->obj;
+        InterlockedExchange(&r->ev.away, leave);
+        if (leave) mad_unresident(d, r->buffer); else mad_resident(d, r->buffer);
+    }
+}
+/* ev_lock held: hand an evicted object to the worker (started the first time). 0 = it stays resident. */
+static int mad_ev_queue_locked(struct mad_device *d, void *obj, int heap, struct mad_evs *ev) {
+    if (!d->resset || !d->gpu_event || !d->mtl_device || d->ev_quit || !mad_ev_ops()) return 0;
+    if (!d->ev_queue) d->ev_queue = MTLDevice_newCommandQueue(d->mtl_device, 8);
+    if (!d->ev_queue) return 0;
+    if (!d->ev_thread) d->ev_thread = CreateThread(NULL, 0, mad_ev_worker, d, 0, NULL);
+    if (!d->ev_thread) return 0;
+    if (!mad_grow((void **)&d->evq, &d->evq_cap, d->nevq + 1, sizeof *d->evq)) return 0;
+    InterlockedIncrement(&((struct mad_obj *)obj)->refs);   /* the queue's reference */
+    d->evq[d->nevq].obj = obj; d->evq[d->nevq].heap = heap; d->nevq++;
+    ev->state = MAD_EV_QUEUED; ev->cancel = 0;
+    WakeConditionVariable(&d->ev_work);
+    return 1;
+}
+/* Waits, holding no lock, until the GPU has passed serial s. 0 on device teardown, after 30 s,
+ * or once every object of the batch was taken back. */
+static int mad_ev_wait_gpu(struct mad_device *d, UINT64 s, const struct mad_evq *b, const int *live, unsigned nb) {
+    unsigned waited = 0, i, left;
+    if (!s) return 1;
+    while (!MTLSharedEvent_waitUntilSignaledValue(d->gpu_event, s, 100)) {
+        if ((LONG64)s <= d->gpu_serial_failed) return 1;   /* as mad_strict_drain: a batch that died has stopped */
+        if (d->ev_quit || (waited += 100) >= 30000) return 0;
+        EnterCriticalSection(&d->ev_lock);
+        for (i = 0, left = 0; i < nb; i++) if (live[i] && !mad_ev_rec(&b[i])->cancel) left++;
+        LeaveCriticalSection(&d->ev_lock);
+        if (!left) return 0;
+    }
+    return 1;
+}
+/* The BUSY owner, after the GPU wait: the copy, then volatile. 0 = nothing changed and no copy kept. */
+static int mad_ev_move_out(struct mad_device *d, const struct mad_evq *e, struct mad_evs *ev, const char **why) {
+    obj_handle_t mem, src, alias = 0, stage;
+    UINT64 len;
+    UINT prior;
+    if (e->heap) {
+        struct mad_memheap *h = e->obj;
+        struct WMTBufferInfo bi;
+        UINT64 psz = 0, pal = 0;
+        mem = h->mtl; len = h->desc.SizeInBytes;
+        MTLDevice_heapBufferSizeAndAlign(d->mtl_device, len, WMTResourceStorageModePrivate, &psz, &pal);
+        if (!psz || psz > len) { *why = "its size is not whole pages, so a buffer over it would leave out its last bytes"; return 0; }
+        memset(&bi, 0, sizeof bi); bi.length = len; bi.options = WMTResourceStorageModePrivate;
+        alias = MTLHeap_newBufferAtOffset(mem, &bi, 0);
+        if (!alias) { *why = "Metal placed no buffer over it"; return 0; }
+        src = alias;
+    } else {
+        struct mad_resource *r = e->obj;
+        mem = src = r->buffer; len = r->size ? r->size : 1;
+    }
+    stage = mad_ev_stage_new(d, len);
+    if (!stage) { if (alias) NSObject_release(alias); *why = "no staging file (under 512 MB of disk would be left, or the mapping failed)"; return 0; }
+    if (!mad_ev_copy(d, src, stage, len)) { NSObject_release(stage); if (alias) NSObject_release(alias); *why = "the copy did not complete"; return 0; }
+    prior = mad_ev_purge(mem, MAD_PURGE_VOLATILE);
+    if (prior != MAD_PURGE_NONVOLATILE) {
+        if (prior) mad_ev_purge(mem, MAD_PURGE_NONVOLATILE);   /* as it was */
+        NSObject_release(stage); if (alias) NSObject_release(alias);
+        *why = prior ? "it was purgeable already" : "Metal did not take the purgeable state";
+        return 0;
+    }
+    ev->stage = stage; ev->alias = alias; ev->bytes = len;
+    return 1;
+}
+/* The BUSY owner: non-volatile again, the copy put back unless Metal kept the memory, back in the set. */
+static HRESULT mad_ev_move_in(struct mad_device *d, const struct mad_evq *e, struct mad_evs *ev, int *copied) {
+    obj_handle_t mem = e->heap ? ((struct mad_memheap *)e->obj)->mtl : ((struct mad_resource *)e->obj)->buffer;
+    obj_handle_t dst = e->heap ? ev->alias : mem;
+    UINT prior;
+    *copied = 0;
+    if (!mem || !dst || !ev->stage) return E_OUTOFMEMORY;
+    prior = mad_ev_purge(mem, MAD_PURGE_NONVOLATILE);
+    if (!prior) return E_OUTOFMEMORY;   /* nothing changed; the copy stays */
+    if (prior != MAD_PURGE_VOLATILE || ev->must_copy) {
+        if (!mad_ev_copy(d, ev->stage, dst, ev->bytes) && !mad_ev_copy(d, ev->stage, dst, ev->bytes)) {
+            ev->must_copy = 1;   /* the copy stays; the next MakeResident tries again */
+            return E_OUTOFMEMORY;
+        }
+        *copied = 1;
+    }
+    ev->must_copy = 0;
+    NSObject_release(ev->stage); ev->stage = 0;
+    if (ev->alias) { NSObject_release(ev->alias); ev->alias = 0; }
+    mad_ev_residency(d, e, 0);
+    return S_OK;
+}
+/* ev_lock held on entry and on return, let go while a copy runs. requeue: an Evict that came in
+ * meanwhile is honoured once the object is back (not for a placement, which needs it in). */
+static HRESULT mad_ev_back_locked(struct mad_device *d, const struct mad_evq *e, struct mad_evs *ev, int requeue) {
+    HRESULT hr;
+    int copied = 0;
+    UINT64 t0, bytes;
+    obj_handle_t pool;
+    for (;;) {
+        if (ev->state == MAD_EV_IN) return S_OK;
+        if (ev->state == MAD_EV_QUEUED) {   /* still resident */
+            if (requeue && ev->rcm1 < 0) return S_OK;   /* an Evict after this MakeResident wants it out: it stays queued */
+            ev->state = MAD_EV_IN; InterlockedIncrement(&g_ev_cancelled); return S_OK;   /* the worker lets it go */
+        }
+        if (ev->state == MAD_EV_OUT) break;
+        if (!ev->moving) ev->cancel = 1;   /* BUSY, still waiting for the GPU: the worker puts it back within 100 ms */
+        SleepConditionVariableCS(&d->ev_cv, &d->ev_lock, INFINITE);
+    }
+    ev->state = MAD_EV_BUSY; ev->moving = 1; bytes = ev->bytes;
+    LeaveCriticalSection(&d->ev_lock);
+    pool = NSAutoreleasePool_alloc_init();
+    t0 = mad_tick();
+    hr = mad_ev_move_in(d, e, ev, &copied);
+    t0 = mad_tick() - t0;
+    if (pool) NSObject_release(pool);
+    EnterCriticalSection(&d->ev_lock);
+    ev->moving = 0; ev->cancel = 0;
+    if (SUCCEEDED(hr)) {
+        char tail[96];
+        ev->state = MAD_EV_IN; ev->bytes = 0;
+        InterlockedDecrement(&g_ev_out_n); InterlockedExchangeAdd64(&g_ev_out_bytes, -(LONG64)bytes);
+        InterlockedIncrement(&g_ev_back); InterlockedIncrement(copied ? &g_ev_copied : &g_ev_kept);
+        snprintf(tail, sizeof tail, "back: %.1f MB in %.1f ms%s", (double)bytes / 1048576.0,
+                 1000.0 * (double)t0 / (double)mad_tick_freq(), copied ? " (copied back)" : " (Metal kept it)");
+        mad_ev_report(tail);
+        if (requeue && ev->rcm1 < 0) mad_ev_queue_locked(d, e->obj, e->heap, ev);
+    } else {
+        static volatile LONG said;
+        ev->state = MAD_EV_OUT;
+        if (InterlockedIncrement(&said) <= 8)
+            d3d12_log("[d3d12-evict] %s did NOT come back (%.1f MB): its copy is kept, MakeResident answers E_OUTOFMEMORY and the next one tries again\n",
+                      e->heap ? "a heap" : "a buffer", (double)bytes / 1048576.0);
+    }
+    WakeAllConditionVariable(&d->ev_cv);
+    return hr;
+}
+static DWORD WINAPI mad_ev_worker(void *arg) {
+    struct mad_device *d = arg;
+    for (;;) {
+        struct mad_evq b[64];
+        int live[64];   /* 1 = being moved by this batch, 2 = moved out */
+        const char *why[64];
+        unsigned nb, i, nlive = 0, nout = 0, ntex = 0;
+        UINT64 s, moved = 0, t0, t1;
+        obj_handle_t pool;
+        int gpu_ok = 0;
+        EnterCriticalSection(&d->ev_lock);
+        while (!d->nevq && !d->ev_quit) SleepConditionVariableCS(&d->ev_work, &d->ev_lock, INFINITE);
+        if (d->ev_quit) { LeaveCriticalSection(&d->ev_lock); return 0; }   /* mad_ev_stop lets go of what is left */
+        nb = d->nevq < 64 ? d->nevq : 64;
+        memcpy(b, d->evq, nb * sizeof *b);
+        memmove(d->evq, d->evq + nb, (d->nevq - nb) * sizeof *d->evq);
+        d->nevq -= nb;
+        for (i = 0; i < nb; i++) {
+            struct mad_evs *ev = mad_ev_rec(&b[i]);
+            live[i] = 0; why[i] = NULL;
+            if (ev->state != MAD_EV_QUEUED) continue;   /* taken back meanwhile, or this object's other entry has it */
+            if (ev->rcm1 >= 0 || ev->placing || ((struct mad_obj *)b[i].obj)->refs <= 1) { ev->state = MAD_EV_IN; continue; }   /* wanted again, or only the queue holds it: it goes as it is */
+            if (b[i].heap && g_ev_mode < 2 && mad_ev_heap_textures((struct mad_memheap *)b[i].obj)) {   /* d3d12-evict = 2 moves it */
+                ev->state = MAD_EV_IN; ntex++;
+                InterlockedIncrement(&g_ev_texheap);
+                InterlockedExchangeAdd64(&g_ev_texheap_bytes, (LONG64)((struct mad_memheap *)b[i].obj)->desc.SizeInBytes);
+                continue;
+            }
+            ev->state = MAD_EV_BUSY; ev->cancel = 0; ev->moving = 0; live[i] = 1; nlive++;
+        }
+        LeaveCriticalSection(&d->ev_lock);
+        pool = NSAutoreleasePool_alloc_init();
+        if (nlive) {
+            for (i = 0; i < nb; i++) if (live[i]) mad_ev_residency(d, &b[i], 1);
+            if (d->resset && InterlockedExchange(&d->resset_dirty, 0)) MTLResidencySet_commit(d->resset);
+            mad_device_flush_all(d);
+            EnterCriticalSection(&d->fence_lock);
+            s = (UINT64)d->gpu_serial_committed;
+            LeaveCriticalSection(&d->fence_lock);
+            gpu_ok = mad_ev_wait_gpu(d, s, b, live, nb);
+        }
+        t0 = mad_tick();
+        for (i = 0; i < nb; i++) {
+            struct mad_evs *ev = mad_ev_rec(&b[i]);
+            int go;
+            if (!live[i]) continue;
+            EnterCriticalSection(&d->ev_lock);
+            go = gpu_ok && !ev->cancel;
+            if (go) ev->moving = 1;
+            LeaveCriticalSection(&d->ev_lock);
+            if (!go) why[i] = gpu_ok || ev->cancel ? NULL : "the GPU did not get past it within 30 s";
+            if (go && mad_ev_move_out(d, &b[i], ev, &why[i])) { live[i] = 2; moved += ev->bytes; nout++; }
+            else mad_ev_residency(d, &b[i], 0);   /* back as it was */
+        }
+        t1 = mad_tick();
+        EnterCriticalSection(&d->ev_lock);
+        for (i = 0; i < nb; i++) {
+            struct mad_evs *ev = mad_ev_rec(&b[i]);
+            if (!live[i]) continue;
+            if (live[i] == 2) {
+                ev->state = MAD_EV_OUT;
+                InterlockedIncrement(&g_ev_out_n); InterlockedIncrement(&g_ev_evicted);
+                InterlockedExchangeAdd64(&g_ev_out_bytes, (LONG64)ev->bytes);
+            } else {
+                int again = ev->cancel && ev->rcm1 < 0;   /* a MakeResident took it back, then an Evict wanted it out again */
+                ev->state = MAD_EV_IN;
+                if (ev->cancel) InterlockedIncrement(&g_ev_cancelled); else InterlockedIncrement(&g_ev_failed);
+                if (again && !ev->placing) mad_ev_queue_locked(d, b[i].obj, b[i].heap, ev);
+            }
+            ev->cancel = 0; ev->moving = 0;
+        }
+        WakeAllConditionVariable(&d->ev_cv);
+        LeaveCriticalSection(&d->ev_lock);
+        for (i = 0; i < nb; i++)
+            if (live[i] == 1 && why[i])
+                mad_ev_refused(&b[i], b[i].heap ? ((struct mad_memheap *)b[i].obj)->desc.SizeInBytes : ((struct mad_resource *)b[i].obj)->size, why[i]);
+        if (nout || ntex) {
+            char tail[128];
+            snprintf(tail, sizeof tail, "out: %u of %u, %.1f MB in %.1f ms (%u heaps held textures)", nout, nb, (double)moved / 1048576.0,
+                     1000.0 * (double)(t1 - t0) / (double)mad_tick_freq(), ntex);
+            mad_ev_report(tail);
+        }
+        if (pool) NSObject_release(pool);
+        for (i = 0; i < nb; i++) mad_ev_unref(&b[i]);
+    }
+}
+/* Device teardown: the worker stops (it finishes the object it is copying), what it had not
+ * reached stays resident, and the queue's references go. */
+static void mad_ev_stop(struct mad_device *d) {
+    struct mad_evq *q; unsigned n, i;
+    if (d->ev_thread) {
+        EnterCriticalSection(&d->ev_lock);
+        InterlockedExchange(&d->ev_quit, 1);
+        WakeAllConditionVariable(&d->ev_work);
+        LeaveCriticalSection(&d->ev_lock);
+        WaitForSingleObject(d->ev_thread, 10000);
+        CloseHandle(d->ev_thread); d->ev_thread = NULL;
+    }
+    EnterCriticalSection(&d->ev_lock);
+    q = d->evq; n = d->nevq;
+    d->evq = NULL; d->nevq = d->evq_cap = 0;
+    for (i = 0; i < n; i++) if (mad_ev_rec(&q[i])->state == MAD_EV_QUEUED) mad_ev_rec(&q[i])->state = MAD_EV_IN;
+    LeaveCriticalSection(&d->ev_lock);
+    for (i = 0; i < n; i++) mad_ev_unref(&q[i]);
+    free(q);
+    if (d->ev_queue) { NSObject_release(d->ev_queue); d->ev_queue = 0; }
+}
+/* The last reference went (refs 0: nobody can be moving it). An evicted object's copy goes with it;
+ * `away` stays set, so the release path does not take it out of the residency set again. */
+static void mad_ev_res_gone(struct mad_resource *r) {
+    if (r->ev.state != MAD_EV_OUT) return;
+    if (r->ev.stage) NSObject_release(r->ev.stage);
+    r->ev.stage = 0; r->ev.state = MAD_EV_IN;
+    InterlockedDecrement(&g_ev_out_n); InterlockedExchangeAdd64(&g_ev_out_bytes, -(LONG64)r->ev.bytes);
+}
+static int mad_ev_heap_gone(struct mad_memheap *h) {   /* 1 = it was evicted: release its Metal heap at once */
+    if (h->ev.state != MAD_EV_OUT) return 0;
+    if (h->ev.alias) NSObject_release(h->ev.alias);
+    if (h->ev.stage) NSObject_release(h->ev.stage);
+    h->ev.alias = h->ev.stage = 0; h->ev.state = MAD_EV_IN;
+    InterlockedDecrement(&g_ev_out_n); InterlockedExchangeAdd64(&g_ev_out_bytes, -(LONG64)h->ev.bytes);
+    return 1;
+}
+/* CreatePlacedResource: an evicted heap comes back first and the worker leaves it alone until
+ * the placement is done. Its D3D12 count stays as the game left it. E_OUTOFMEMORY when its
+ * copy could not be put back: the heap is still out of the residency set, so nothing may be
+ * placed in it (mad_ev_place_end is then not called). */
+static HRESULT mad_ev_place_begin(struct mad_memheap *h) {
+    struct mad_device *d = h->device;
+    struct mad_evq e;
+    HRESULT hr = S_OK;
+    if (!d || !h->mtl || !mad_ev_on()) return S_OK;
+    e.obj = h; e.heap = 1;
+    EnterCriticalSection(&d->ev_lock);
+    if (h->ev.state != MAD_EV_IN) hr = mad_ev_back_locked(d, &e, &h->ev, 0);
+    if (SUCCEEDED(hr)) h->ev.placing++;
+    LeaveCriticalSection(&d->ev_lock);
+    return hr;
+}
+static void mad_ev_place_end(struct mad_memheap *h) {
+    struct mad_device *d = h->device;
+    if (!d || !h->mtl || g_ev_mode < 1) return;   /* as mad_ev_place_begin, which read the mode first */
+    EnterCriticalSection(&d->ev_lock);
+    if (h->ev.placing > 0) h->ev.placing--;
+    LeaveCriticalSection(&d->ev_lock);
+}
+static HRESULT STDMETHODCALLTYPE device_Evict(ID3D12Device10 *This, UINT n, ID3D12Pageable *const *objs) {
+    UINT i;
+    LONG left = 0;
+    if (!mad_ev_on()) return stub_ID3D12Device10_Evict(This, n, objs);
+    if (n && !objs) return E_INVALIDARG;
+    for (i = 0; i < n; i++) {
+        struct mad_device *d; int kind, why, on_way = 0, wanted = 0; UINT64 bytes;
+        struct mad_evs *ev = mad_ev_of(objs[i], &d, &kind, &why, &bytes);
+        if (ev) {
+            EnterCriticalSection(&d->ev_lock);
+            if (ev->rcm1 > -1) ev->rcm1--;
+            wanted = ev->rcm1 >= 0;   /* MakeResident more often than Evict: still resident, as D3D12 counts */
+            if (!wanted && ev->state != MAD_EV_IN) on_way = 1;   /* on its way out, or out already */
+            else if (!wanted && kind && !ev->placing) on_way = mad_ev_queue_locked(d, objs[i], kind == MAD_EVK_HEAP, ev);
+            LeaveCriticalSection(&d->ev_lock);
+        }
+        if (!on_way && !wanted) {
+            int w = kind ? MAD_EVW_OTHER : why;   /* movable but refused: no op 30, no residency set, a placement running */
+            InterlockedIncrement(&g_ev_left[w]); left++;
+            if (w == MAD_EVW_TEX) InterlockedExchangeAdd64(&g_ev_left_tex_bytes, (LONG64)bytes);
+        }
+    }
+    if (left) {
+        char tail[64];
+        snprintf(tail, sizeof tail, "an Evict left %ld of %u resident", (long)left, n);
+        mad_ev_report(tail);
+    }
+    return S_OK;
+}
+/* MakeResident / EnqueueMakeResident: each object's count goes up, and every one that is wanted
+ * again is back before this returns. deny_overbudget (D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET):
+ * E_OUTOFMEMORY and nothing changed when bringing them back would leave under 256 MB of what
+ * iOS lets this process have (os_proc_available_memory: the budget that ends the app). */
+static HRESULT mad_ev_make_resident(UINT n, ID3D12Pageable *const *objs, int deny_overbudget) {
+    UINT i;
+    HRESULT hr = S_OK;
+    if (n && !objs) return E_INVALIDARG;
+    if (deny_overbudget) {
+        UINT64 need = 0, avail;
+        for (i = 0; i < n; i++) {
+            struct mad_device *d; int kind, why; UINT64 bytes;
+            struct mad_evs *ev = mad_ev_of(objs[i], &d, &kind, &why, &bytes);
+            if (!ev) continue;
+            EnterCriticalSection(&d->ev_lock);
+            if (ev->rcm1 == -1 && (ev->state == MAD_EV_OUT || ev->state == MAD_EV_BUSY)) need += bytes;
+            LeaveCriticalSection(&d->ev_lock);
+        }
+        if (need && (avail = mad_ev_avail()) && avail < need + (256ull << 20)) {
+            static volatile LONG said;
+            if (InterlockedIncrement(&said) <= 8)
+                d3d12_log("[d3d12-evict] EnqueueMakeResident(DENY_OVERBUDGET) refused: %llu MB to bring back, %llu MB available\n",
+                          (unsigned long long)(need >> 20), (unsigned long long)(avail >> 20));
+            return E_OUTOFMEMORY;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        struct mad_device *d; int kind, why; UINT64 bytes;
+        struct mad_evs *ev = mad_ev_of(objs[i], &d, &kind, &why, &bytes);
+        if (!ev) continue;
+        EnterCriticalSection(&d->ev_lock);
+        ev->rcm1++;
+        if (ev->rcm1 >= 0 && ev->state != MAD_EV_IN) {
+            struct mad_evq e;
+            e.obj = objs[i]; e.heap = ((const struct mad_obj *)objs[i])->vtbl == (const void *)&g_memheap_vtbl;
+            if (FAILED(mad_ev_back_locked(d, &e, ev, 1))) hr = E_OUTOFMEMORY;
+        }
+        LeaveCriticalSection(&d->ev_lock);
+    }
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE device_MakeResident(ID3D12Device10 *This, UINT n, ID3D12Pageable *const *objs) {
+    if (!mad_ev_on()) return stub_ID3D12Device10_MakeResident(This, n, objs);
+    return mad_ev_make_resident(n, objs, 0);
+}
+
 static HRESULT STDMETHODCALLTYPE device_CreatePlacedResource(ID3D12Device *This, ID3D12Heap *heap,
         UINT64 offset, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
         const D3D12_CLEAR_VALUE *clear, REFIID riid, void **out) {
@@ -15345,7 +16000,9 @@ static HRESULT STDMETHODCALLTYPE device_CreatePlacedResource(ID3D12Device *This,
     static unsigned said;
     (void)state; (void)clear;
     if (!h || !desc || !out) { if (said++ < 8) d3d12_log("[madeira-d3d12] CreatePlacedResource: null heap/desc/out\n"); return E_INVALIDARG; }
+    if (FAILED(hr = mad_ev_place_begin(h))) { *out = NULL; return hr; }   /* d3d12-evict: an evicted heap comes back first */
     hr = mad_create_resource_at((struct mad_device *)This, h->desc.Properties.Type, desc, riid, out, h, offset);   /* ml1145 */
+    mad_ev_place_end(h);
     if (SUCCEEDED(hr) && *out) {   /* madeira-bcd: every placement, so a capture's alias report can be followed back */
         static LONG psaid; const struct mad_resource *pr = (const struct mad_resource *)*out; char t[80];
         if (InterlockedIncrement(&psaid) <= 6000) {
@@ -20876,11 +21533,20 @@ static HRESULT STDMETHODCALLTYPE device_SetResidencyPriority(ID3D12Device10 *Thi
     (void)This; (void)n; (void)objs; (void)prio;
     return S_OK;                     /* unified memory: everything is resident */
 }
+/* d3d12-evict: MakeResident's work, done before the fence is signalled (the copies are short and
+ * the game waits on the fence anyway). DENY_OVERBUDGET (0x1): E_OUTOFMEMORY with nothing made
+ * resident and the fence left alone when bringing the objects back would leave under 256 MB of
+ * what iOS lets the process have; without it the objects come back whatever the budget, as on
+ * Windows. With d3d12-evict = 0 everything is resident already and the fence is signalled at once. */
 static HRESULT STDMETHODCALLTYPE device_EnqueueMakeResident(ID3D12Device10 *This, D3D12_RESIDENCY_FLAGS flags,
         UINT n, ID3D12Pageable *const *objs, ID3D12Fence *fence, UINT64 value) {
-    (void)This; (void)flags; (void)n; (void)objs;
+    (void)This;
     if (!fence) return E_INVALIDARG;
-    return fence_Signal(fence, value);   /* resident already; complete the request at once */
+    if (mad_ev_on()) {
+        HRESULT hr = mad_ev_make_resident(n, objs, ((UINT)flags & 0x1u) != 0);   /* 0x1 = D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET */
+        if (FAILED(hr)) return hr;
+    }
+    return fence_Signal(fence, value);
 }
 static void STDMETHODCALLTYPE device_RemoveDevice(ID3D12Device10 *This) {
     struct mad_device *d = (struct mad_device *)This;
@@ -21182,6 +21848,8 @@ static void build_vtables(void) {
     g_device_vtbl.CreateCommandQueue1                = device_CreateCommandQueue1;
     g_device_vtbl.SetResidencyPriority               = device_SetResidencyPriority;
     g_device_vtbl.EnqueueMakeResident                = device_EnqueueMakeResident;
+    g_device_vtbl.MakeResident                       = device_MakeResident;   /* d3d12-evict (each falls back to its stub when the key is off) */
+    g_device_vtbl.Evict                              = device_Evict;
     g_device_vtbl.RemoveDevice                       = device_RemoveDevice;
     g_device_vtbl.GetDeviceRemovedReason             = device_GetDeviceRemovedReason;
     g_device_vtbl.GetAdapterLuid                     = device_GetAdapterLuid;
@@ -21481,6 +22149,8 @@ __declspec(dllexport) HRESULT WINAPI MadeiraD3D12CreateDevice(IUnknown *adapter,
     InitializeCriticalSection(&d->vis_lock);    /* ml1088 */
     InitializeCriticalSection(&d->vis_pub_lock); /* ml1092 */
     InitializeCriticalSection(&d->heap_lock);   /* ml1072 */
+    InitializeCriticalSection(&d->ev_lock);     /* d3d12-evict */
+    InitializeConditionVariable(&d->ev_cv); InitializeConditionVariable(&d->ev_work);
     g_hp_dev = d;
     InitializeCriticalSection(&d->fence_lock);
     if (d->mtl_device) d->mtl_queue = MTLDevice_newCommandQueue(d->mtl_device, 64);

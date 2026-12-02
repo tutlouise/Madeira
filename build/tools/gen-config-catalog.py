@@ -1283,6 +1283,19 @@ OVERLAY = {
                         "in ns when the resolve is recorded (plus its place in the range), and GetClockCalibration's GPU value is "
                         "the same clock, for a game that spins on zero timestamps. Nothing is measured on the GPU. Read once per "
                         "game start."},
+    # madeira_d3d12.c's Evict / MakeResident read it (with build/dxmt-patches/0006-d3d12-evict-purgeable.patch).
+    "d3d12-evict": {"category": "Direct3D 12", "title": "Move memory a game evicts to storage",
+                "kind": "choice", "default": "1", "sources": ["madeira-d3d12/src/pe/madeira_d3d12.c",
+                                                          "build/dxmt-patches/0006-d3d12-evict-purgeable.patch"],
+                "choices": [("", "Default (1)"), ("0", "Off"), ("1", "Heaps without textures, GPU buffers"),
+                            ("2", "Heaps with textures too")],
+                "note": "When a Direct3D 12 game evicts GPU memory it isn't using (Unreal does once it nears its "
+                        "budget), Madeira copies it to the device's storage and lets iOS take the pages back, so it "
+                        "no longer counts toward the memory limit; MakeResident brings it back. 1 (default): heaps "
+                        "with no textures in them and GPU-only buffers of 1 MB and up. 2: heaps holding textures "
+                        "too (untried). Textures made on their own and buffers the CPU can see always stay. "
+                        "[d3d12-evict] lines in the log say how much moved. 0: Evict and MakeResident are refused, "
+                        "as before. Read once per session."},
     "write-buffer-immediate": {"category": "Direct3D 12", "title": "WriteBufferImmediate writes its values", "kind": "bool",
                 "default": "0",
                 "note": "Default off: the method stays a stub (nothing written). 1: the values are written by the GPU in list "

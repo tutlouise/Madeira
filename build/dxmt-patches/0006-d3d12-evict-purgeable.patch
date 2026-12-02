@@ -1,0 +1,113 @@
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index bc18fc5..1e245c5 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -7445,6 +7445,93 @@ static uint32_t madeira_rp_store(const struct madeira_rp_store_req *r) {
+   return 1;
+ }
+ 
++/* Siege (build/dxmt-patches/0006): MadeiraCtl ops 30 and 31, for madeira-d3d12's
++ * ID3D12Device::Evict / MakeResident (madeira.cfg d3d12-evict, "RESIDENCY" in
++ * madeira_d3d12.c).
++ *
++ * On an 8 GB iPhone the app is stopped at about 6.1 GB of phys_footprint, and GTA V
++ * Enhanced took Metal from 540 MB to 2.1 GB in ten minutes (2026-11-29). XNU charges
++ * neither file-backed pages nor purgeable memory in the volatile or empty state to
++ * phys_footprint. So an object the game evicts is copied by the GPU into a buffer over
++ * a file mapping (op 31) and then made volatile (op 30); MakeResident makes it
++ * non-volatile again and copies it back only when the system emptied it meanwhile.
++ *
++ * op 30: purgeable state. ptr = an MTLResource or MTLHeap, len = the MTLPurgeableState
++ *        to set (1 keep current, 2 non-volatile, 3 volatile, 4 empty); ret = the state
++ *        it had before (1-4), 0 = not done. ptr 0 is a probe: ret 1 = ops 30 and 31 exist.
++ * op 31: a staging buffer. ptr = struct madeira_evict_stage_req, len = its size. A
++ *        shared no-copy MTLBuffer over a MAP_SHARED mapping of an unlinked file in the
++ *        app's tmp directory, with no file protection like the swap file and the ml1076
++ *        canary (the mapping must survive the device locking). Its blocks are reserved
++ *        up front (F_PREALLOCATE) where the file system can, and it is refused when the
++ *        disk would keep less than 512 MB free, so writing it back cannot run out of
++ *        space later. ret = 1 with `buffer` (+1; NSObject_release unmaps it) and
++ *        `length` rounded up to the page size; 0 = none.
++ * Both answer 0 in remote mode: the memory lives on the other machine. */
++#include <sys/mount.h>   /* fstatfs */
++struct madeira_evict_stage_req { uint64_t device, length, buffer, reserved; };
++static _Atomic unsigned madeira_evict_seq;
++static uint32_t
++madeira_purgeable(uint64_t obj, uint64_t state) {
++  id o = (id)(uintptr_t)obj;
++  if (!obj) return 1;   /* probe */
++  if (state < 1 || state > 4 || ![o respondsToSelector:@selector(setPurgeableState:)]) return 0;
++  /* MTLHeap and MTLResource declare the same method; a heap's state covers all of its memory */
++  return (uint32_t)[(id<MTLResource>)o setPurgeableState:(MTLPurgeableState)state];
++}
++static uint32_t
++madeira_evict_stage(struct madeira_evict_stage_req *r) {
++  char path[1024];
++  size_t pg = (size_t)getpagesize(), len;
++  int fd;
++  void *p;
++  id<MTLBuffer> b;
++  fstore_t fs;
++  struct statfs sf;
++  if (!r->device || !r->length) return 0;
++  len = ((size_t)r->length + pg - 1) & ~(pg - 1);
++  path[0] = 0;
++  @autoreleasepool {
++    NSString *dir = NSTemporaryDirectory();
++    if (dir)
++      snprintf(path, sizeof path, "%s/madeira-evict-%d-%u.bin", dir.fileSystemRepresentation, (int)getpid(),
++               atomic_fetch_add_explicit(&madeira_evict_seq, 1, memory_order_relaxed));
++  }
++  if (!path[0]) return 0;
++  unlink(path);
++  fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++  if (fd < 0) return 0;
++#if TARGET_OS_IOS
++  @autoreleasepool {
++    [[NSFileManager defaultManager] setAttributes:@{NSFileProtectionKey: NSFileProtectionNone}
++                                     ofItemAtPath:[NSString stringWithUTF8String:path] error:nil];
++  }
++#endif
++  unlink(path);
++  if (fstatfs(fd, &sf) || (unsigned long long)sf.f_bavail * sf.f_bsize < (unsigned long long)len + (512ull << 20)) {
++    close(fd);
++    return 0;
++  }
++  memset(&fs, 0, sizeof fs);
++  fs.fst_flags = F_ALLOCATEALL;
++  fs.fst_posmode = F_PEOFPOSMODE;
++  fs.fst_length = (off_t)len;
++  if (fcntl(fd, F_PREALLOCATE, &fs) == -1 && errno == ENOSPC) { close(fd); return 0; }
++  if (ftruncate(fd, (off_t)len)) { close(fd); return 0; }
++  p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  close(fd);   /* the mapping keeps the file */
++  if (p == MAP_FAILED) return 0;
++  b = [(id<MTLDevice>)(uintptr_t)r->device newBufferWithBytesNoCopy:p
++                                                             length:len
++                                                            options:MTLResourceStorageModeShared
++                                                        deallocator:^(void *ptr, NSUInteger n) { munmap(ptr, n); }];
++  if (!b) { munmap(p, len); return 0; }
++  if (wmt_stale_probe_on()) wmt_freed_set((uintptr_t)b, 0);   /* ml1156: a new buffer at a recycled address is alive */
++  r->buffer = (uint64_t)(uintptr_t)b;
++  r->length = len;
++  return 1;
++}
++
+ static NTSTATUS _madeira_ctl(void *args) {
+   struct madeira_ctl_args *a = args;
+   if (!a) return STATUS_SUCCESS;
+@@ -7604,6 +7691,14 @@ static NTSTATUS _madeira_ctl(void *args) {
+     if (!a->ptr || a->len < sizeof(struct madeira_rp_store_req) || wmtr_enabled()) break;
+     a->ret = madeira_rp_store((const struct madeira_rp_store_req *)(uintptr_t)a->ptr);
+     break;
++  case 30:    /* Siege 0006: purgeable state for madeira-d3d12's Evict / MakeResident; ptr 0 = probe */
++    if (wmtr_enabled()) break;
++    a->ret = madeira_purgeable(a->ptr, a->len);
++    break;
++  case 31:    /* Siege 0006: a file-backed staging buffer for an evicted object's copy */
++    if (!a->ptr || a->len < sizeof(struct madeira_evict_stage_req) || wmtr_enabled()) break;
++    a->ret = madeira_evict_stage((struct madeira_evict_stage_req *)(uintptr_t)a->ptr);
++    break;
+   default: break;
+   }
+   return STATUS_SUCCESS;
