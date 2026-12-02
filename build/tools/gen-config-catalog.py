@@ -1006,9 +1006,11 @@ OVERLAY = {
     # madeira-bcd: lean periodic diagnostics (build/ntdll-unix/server_ios.c, virtual_ios.c).
     "env.MADEIRA_LEAN_DIAG": {"category": "Debugging / logs", "title": "Lean diagnostics (no thread-suspending samplers)",
                 "kind": "bool", "default": "0",
-                "sources": ["build/ntdll-unix/server_ios.c", "build/ntdll-unix/virtual_ios.c"],
+                "sources": ["build/ntdll-unix/server_ios.c", "build/ntdll-unix/virtual_ios.c",
+                            "app/Madeira/Winios/Winios.m"],
                 "note": "1: the samplers that suspend threads stop ([thread-sample] bursts every 20 s, the guest RIP "
-                        "profile behind [rip-profile] and [cpu-split], [wprof]); the warmer's address-space walks "
+                        "profile behind [rip-profile] and [cpu-split], [wprof], and the [thread-stacks] dump of every "
+                        "thread every 20 s; a [main-stall] still dumps); the warmer's address-space walks "
                         "([phys-map], slot and window inventory) run every ~10 min instead of every minute, its zone "
                         "check and allocation probe every minute instead of every 2 s; mprotect_exec's per-call ERR "
                         "line is kept for the first 200 calls, then every 1000th. [xp], [xp-t], [xp-api] and "

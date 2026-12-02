@@ -3332,7 +3332,8 @@ static void ios_wprof_main( void )
  *     GPU busy 948 ms = 95% (31.6 ms/frame) | cmdbufs 124, span sum 1010 ms,
  *     in flight max 3 | nextDrawable wait 12.0 ms (max 4.1) | per frame:
  *     render 41.0 compute 9.0 blit 6.0 passes, attachments load 22.0 store
- *     63.0 clear 19.0 | panel 120 Hz intent 60 mode 1 | limiter 0.0 ms
+ *     63.0 clear 19.0 | panel 120 Hz intent 60 mode 1 | limiter 0.0 ms |
+ *     longest frame 41.7 ms, 0 over 50 ms
  *
  * "GPU busy" is the union of the command buffers' GPUStartTime..GPUEndTime
  * (ios_frame_gpu_span, for a winemetal that reports it; ours does not yet,
@@ -3349,6 +3350,17 @@ static uint64_t ios_fr_dw_ns, ios_fr_dw_max_ns, ios_fr_lim_ns, ios_fr_qmax, ios_
 static volatile int ios_fr_panel_hz, ios_fr_intent_hz, ios_fr_mode;
 static pthread_mutex_t ios_fr_gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static double ios_fr_gpu_end;   /* GPU timeline high-water mark (s), under ios_fr_gpu_lock */
+/* Stutter, which a per-second average hides: the longest gap between two
+ * presents (mach ticks) and how many gaps passed IOS_FR_HITCH_NS. */
+static uint64_t ios_fr_last_present, ios_fr_gap_max, ios_fr_hitches;
+#define IOS_FR_HITCH_NS 50000000ull
+
+static uint64_t ios_fr_ticks_ns( uint64_t ticks )
+{
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info( &tb );
+    return ticks * tb.numer / tb.denom;
+}
 
 #define IOS_FR_ADD(v, x) __atomic_fetch_add( &(v), (uint64_t)(x), __ATOMIC_RELAXED )
 #define IOS_FR_TAKE(v)   __atomic_exchange_n( &(v), 0, __ATOMIC_RELAXED )
@@ -3363,8 +3375,8 @@ static void ios_fr_maybe_report( void )
 {
     static mach_timebase_info_data_t tb;
     uint64_t now = mach_absolute_time(), t0 = __atomic_load_n( &ios_fr_t0, __ATOMIC_RELAXED ), one_s;
-    double secs, frames, busy, span, dw, dwmax, lim;
-    uint64_t ticks, pres, skip, cmdbufs, qmax, pass[3], att[3];
+    double secs, frames, busy, span, dw, dwmax, lim, gapmax;
+    uint64_t ticks, pres, skip, cmdbufs, qmax, pass[3], att[3], hitches;
     int i;
 
     if (!tb.denom) mach_timebase_info( &tb );
@@ -3379,14 +3391,17 @@ static void ios_fr_maybe_report( void )
     busy = IOS_FR_TAKE( ios_fr_busy_ns ) / 1e6; span = IOS_FR_TAKE( ios_fr_span_ns ) / 1e6;
     dw = IOS_FR_TAKE( ios_fr_dw_ns ) / 1e6; dwmax = IOS_FR_TAKE( ios_fr_dw_max_ns ) / 1e6; lim = IOS_FR_TAKE( ios_fr_lim_ns ) / 1e6;
     for (i = 0; i < 3; i++) { pass[i] = IOS_FR_TAKE( ios_fr_pass[i] ); att[i] = IOS_FR_TAKE( ios_fr_att[i] ); }
+    gapmax = ios_fr_ticks_ns( IOS_FR_TAKE( ios_fr_gap_max ) ) / 1e6; hitches = IOS_FR_TAKE( ios_fr_hitches );
     frames = pres ? (double)pres : ticks ? (double)ticks : 1.0;
     wine_log_write( "[frame] %.2f s: present %.1f/s (skipped %llu) game %.1f/s | GPU busy %.0f ms = %.0f%% (%.1f ms/frame) | "
                     "cmdbufs %llu, span sum %.0f ms, in flight max %llu | nextDrawable wait %.1f ms (max %.1f) | per frame: render %.1f "
-                    "compute %.1f blit %.1f passes, attachments load %.1f store %.1f clear %.1f | panel %d Hz intent %d mode %d | limiter %.1f ms",
+                    "compute %.1f blit %.1f passes, attachments load %.1f store %.1f clear %.1f | panel %d Hz intent %d mode %d | limiter %.1f ms"
+                    " | longest frame %.1f ms, %llu over %llu ms",
                     secs, pres / secs, (unsigned long long)skip, ticks / secs, busy, secs > 0 ? busy / (secs * 10.0) : 0.0, busy / frames,
                     (unsigned long long)cmdbufs, span, (unsigned long long)qmax, dw, dwmax,
                     pass[0] / frames, pass[2] / frames, pass[1] / frames, att[0] / frames, att[1] / frames, att[2] / frames,
-                    ios_fr_panel_hz, ios_fr_intent_hz, ios_fr_mode, lim );
+                    ios_fr_panel_hz, ios_fr_intent_hz, ios_fr_mode, lim, gapmax, (unsigned long long)hitches,
+                    IOS_FR_HITCH_NS / 1000000ull );
 }
 
 /* Called once at process init (the sampler arming site): reads the switch. */
@@ -3412,7 +3427,18 @@ void ios_frame_game_tick( void )
 void ios_frame_encode_present( int skipped )
 {
     if (!ios_frame_stats_on) return;
-    if (skipped) IOS_FR_ADD( ios_fr_skipped, 1 ); else IOS_FR_ADD( ios_fr_presents, 1 );
+    if (skipped) IOS_FR_ADD( ios_fr_skipped, 1 );
+    else
+    {
+        uint64_t now = mach_absolute_time();
+        uint64_t prev = __atomic_exchange_n( &ios_fr_last_present, now, __ATOMIC_RELAXED );
+        IOS_FR_ADD( ios_fr_presents, 1 );
+        if (prev && now > prev)
+        {
+            ios_fr_max( &ios_fr_gap_max, now - prev );
+            if (ios_fr_ticks_ns( now - prev ) > IOS_FR_HITCH_NS) IOS_FR_ADD( ios_fr_hitches, 1 );
+        }
+    }
     ios_fr_maybe_report();
 }
 
@@ -6930,7 +6956,7 @@ void server_init_process_done(void)
                                probes_env, probes ? "; [xp] counters stay" : "; [xp] counters off too");
             if (ios_lean_diag)
                 wine_log_write("[lean-diag] madeira-bcd MADEIRA_LEAN_DIAG=%s: [thread-sample] bursts, guest RIP profile ([rip-profile], "
-                               "[cpu-split]) and [wprof] off; [sync-census] every 20 s and [xp]/[xp-t]/[xp-api] every 250 ms / 1 s as "
+                               "[cpu-split]), [wprof] and the 20 s [thread-stacks] dump off; [sync-census] every 20 s and [xp]/[xp-t]/[xp-api] every 250 ms / 1 s as "
                                "before; the warmer's memory walks every ~10 min", lean_env);
             ios_frame_stats_arm();   /* [frame]: off unless MADEIRA_FRAME_STATS is set */
             if (probes >= 2) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ ios_thread_sampler_main(); });

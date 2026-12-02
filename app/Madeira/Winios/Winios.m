@@ -1458,14 +1458,21 @@ static void winios_ensure_compositor(void) {
     }
     /* Wedged-thread triage: sample every thread's stack every 20s from
      * an app-side timer — keeps firing even when all wine threads are
-     * stuck (unlike the tree dump, which rides wine's event drain). */
+     * stuck (unlike the tree dump, which rides wine's event drain).
+     * Each dump stops every thread in turn (thread_get_state) and logs
+     * ~700 lines, so lean diagnostics (env.MADEIRA_LEAN_DIAG = 1) skips
+     * it; a [main-stall] still dumps. Read at each tick. */
     static dispatch_source_t stack_timer;
     if (!stack_timer) {
         stack_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         dispatch_source_set_timer(stack_timer, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
                                   20 * NSEC_PER_SEC, NSEC_PER_SEC);
-        dispatch_source_set_event_handler(stack_timer, ^{ ios_dump_all_thread_stacks(); });
+        dispatch_source_set_event_handler(stack_timer, ^{
+            const char *lean = getenv("MADEIRA_LEAN_DIAG");
+            if (lean && *lean && strcmp(lean, "0") != 0) return;
+            ios_dump_all_thread_stacks();
+        });
         dispatch_resume(stack_timer);
     }
 }
